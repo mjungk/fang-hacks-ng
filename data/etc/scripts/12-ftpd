@@ -1,0 +1,38 @@
+#!/bin/sh
+# =====================================================================
+# 12-ftpd - FTP server. Disabled by default because FTP passes
+# credentials and files in cleartext. Prefer sftp/scp over SSH.
+# =====================================================================
+# shellcheck disable=SC1091
+[ -f /etc/fang_hacks.cfg ] && . /etc/fang_hacks.cfg
+# autostart choices made on the Services page
+[ -f "${0%/*}/../services.conf" ] && . "${0%/*}/../services.conf"
+ENABLE_FTP="${ENABLE_FTP:-0}"
+
+start()
+{
+  if pidof ftpd >/dev/null 2>&1; then echo "ftpd already running"; return 0; fi
+  echo "Starting FTP server (only root access via system login)"
+  tcpsvd -vE 0.0.0.0 21 ftpd -w / 2>/dev/null &
+}
+
+stop()  { killall ftpd 2>/dev/null; killall tcpsvd 2>/dev/null; }
+
+status()
+{
+  if pidof ftpd >/dev/null 2>&1 || pidof tcpsvd >/dev/null 2>&1; then echo "running"; return 0; else echo "stopped"; return 1; fi
+}
+
+# run at boot (no argument): only when autostart is on
+boot()
+{
+  [ "$ENABLE_FTP" = 1 ] || { echo "ftpd: autostart is off"; return 0; }
+  start
+}
+
+case "$1" in
+  start)   start ;;
+  stop)    stop ;;
+  status)  status ;;
+  *)       boot ;;
+esac

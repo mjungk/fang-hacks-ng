@@ -1,0 +1,17 @@
+ctrl_interface=/var/run/wpa_supplicant
+ctrl_interface_group=0
+ap_scan=1
+
+# --- WiFi Client configuration ------------------------------------
+# Replace XXXXXXXXX with your network name and password, OR configure
+# it over the web interface (Network -> WiFi Client).
+# ------------------------------------------------------------------
+network={
+	ssid="XXXXXXXXX"
+	key_mgmt=WPA-PSK
+	pairwise=CCMP
+	group=CCMP
+	psk="XXXXXXXX"
+	scan_ssid=1
+	priority=2
+}

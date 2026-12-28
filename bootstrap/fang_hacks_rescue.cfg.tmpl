@@ -1,0 +1,45 @@
+# =============================================================
+# RESCUE configuration template
+# Copy this file to fang_hacks_rescue.cfg on the vfat partition
+# (first, small partition) BEFORE applying hacks, or when you need
+# to change the configuration without using the web interface.
+#
+# On the next boot it overwrites /etc/fang_hacks.cfg with these values. This is the
+# emergency way to fix a wrong network setting: write this card on
+# another machine, insert it, boot, and the camera follows these.
+#
+# It is applied once and then renamed to fang_hacks_rescue.cfg.done.
+# =============================================================
+
+# sensible rescue defaults:
+#  - hacks stay enabled so the webif keeps working
+#  - cloud apps stay disabled (fully local)
+#  - network is set to AP mode => the camera ALWAYS comes up as a
+#    hotspot you can join to reach the web interface, then change
+#    the settings over the web UI.
+HACKS_ENABLED=1
+DISABLE_CLOUD=1
+NETWORK_MODE=2
+
+ENABLE_RTSP=1
+ENABLE_IR_CONTROL=1
+ENABLE_SSH=1
+ENABLE_NTP=1
+ENABLE_TELNETD=0
+ENABLE_FTP=0
+
+# Timezone & NTP defaults (the effective values live on the data
+# partition in <data>/etc/time.conf so the rescue config never drops them):
+NTP_SERVER="time.google.com"
+
+RTSP_RES="1920x1080"
+RTSP_FPS=25
+RTSP_BITRATE=4096
+RTSP_QUEUE=4
+
+# You can also set the web password here:
+WEB_PASSWORD=""
+
+# RTSP password protection is stored separately at <data>/etc/rtsp.auth
+# (one "user:pass" line per user, mode 600) so this rescue config - which
+# overwrites /etc/fang_hacks.cfg - never drops it.

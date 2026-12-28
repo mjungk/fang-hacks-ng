@@ -1,0 +1,39 @@
+#!/bin/sh
+# =====================================================================
+# 10-telnetd - INSECURE emergency shell. Disabled by default.
+# Use SSH (11-dropbear) instead. Only enable this if you really know
+# why you need an unencrypted shell.
+# =====================================================================
+# shellcheck disable=SC1091
+[ -f /etc/fang_hacks.cfg ] && . /etc/fang_hacks.cfg
+# autostart choices made on the Services page
+[ -f "${0%/*}/../services.conf" ] && . "${0%/*}/../services.conf"
+ENABLE_TELNETD="${ENABLE_TELNETD:-0}"
+
+start()
+{
+  if pidof telnetd >/dev/null 2>&1; then echo "telnetd already running"; return 0; fi
+  echo "Starting telnetd on port 2323"
+  /usr/sbin/telnetd -p 2323 -l /media/mmcblk0p2/data/bin/fang_login &
+}
+
+stop()  { killall telnetd 2>/dev/null; }
+
+status()
+{
+  if pidof telnetd >/dev/null 2>&1; then echo "running"; return 0; else echo "stopped"; return 1; fi
+}
+
+# run at boot (no argument): only when autostart is on
+boot()
+{
+  [ "$ENABLE_TELNETD" = 1 ] || { echo "telnetd: autostart is off"; return 0; }
+  start
+}
+
+case "$1" in
+  start)   start ;;
+  stop)    stop ;;
+  status)  status ;;
+  *)       boot ;;
+esac

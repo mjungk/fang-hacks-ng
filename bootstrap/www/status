@@ -1,0 +1,185 @@
+#!/bin/sh
+# =====================================================================
+# status - live preview and system information (read-only).
+# The page reloads the values with ?part=tiles while it is visible.
+# =====================================================================
+
+for _f in /tmp/www/cgi-bin/func.cgi ./func.cgi func.cgi /cgi-bin/func.cgi \
+          /media/mmcblk0p1/bootstrap/www/func.cgi
+do
+  if [ -e "$_f" ]; then
+    # shellcheck disable=SC1090
+    . "$_f"
+    break
+  fi
+done
+unset _f
+parse_query
+check_auth
+if [ "$AUTH_OK" -ne 1 ]; then
+  auth_denied_page
+  exit 0
+fi
+html_headers
+
+DATA="$(resolve_data_home)"
+# shellcheck disable=SC1091
+[ -n "$DATA" ] && [ -f "$DATA/etc/video.conf" ] && . "$DATA/etc/video.conf"
+[ -n "$DATA" ] && [ -f "$DATA/etc/time.conf" ] && . "$DATA/etc/time.conf"
+
+# tile <title> <value> <detail> [percent for the bar]
+tile()
+{
+  _bar=""
+  [ -n "$4" ] && _bar="<meter min=\"0\" max=\"100\" value=\"$4\" aria-hidden=\"true\"></meter>"
+  echo "<div class=\"tile\"><dt>$1</dt><dd><b>$2</b>$_bar<small>$3</small></dd></div>"
+}
+
+CPU_LAST=/tmp/cpu.last
+# CPU load since the previous sample
+read_system()
+{
+  awk -v last="$CPU_LAST" '
+    FILENAME == last { pt = $1; pi = $2; pp = $3; next }
+    FILENAME == "/proc/stat" { if ($1 == "cpu") { t = $2+$3+$4+$5+$6+$7+$8; i = $5+$6 } next }
+    FILENAME == "/proc/loadavg" { l = $1 " / " $2 " / " $3; next }
+    FILENAME == "/proc/uptime" { u = int($1); next }
+    { m[$1] = $2 }
+    END {
+      if (t - pt < 50) p = pp; else p = int(100 * (1 - (i - pi) / (t - pt)) + 0.5)
+      if (t - pt >= 50) print t, i, p > last
+      free = m["MemFree:"] + m["Buffers:"] + m["Cached:"]; tot = m["MemTotal:"]
+      d = int(u / 86400); h = int(u % 86400 / 3600); n = int(u % 3600 / 60)
+      up = d ? d " d " h " h" : (h ? h " h " n " min" : n " min")
+      printf "CPU=%d LOAD=\"%s\" MEM_USED=%d MEM_TOT=%d MEM_PCT=%d UP=\"%s\"\n", p, l, (tot - free) / 1024 + 0.5, tot / 1024 + 0.5, 100 * (tot - free) / tot, up
+    }' "$CPU_LAST" /proc/stat /proc/loadavg /proc/uptime /proc/meminfo
+}
+
+tiles()
+{
+  # without a recent sample, take one now
+  if [ -z "$(find "$CPU_LAST" -mmin -1 2>/dev/null)" ]; then
+    awk '$1 == "cpu" { print $2+$3+$4+$5+$6+$7+$8, $5+$6, 0 }' /proc/stat > "$CPU_LAST"
+    usleep 600000
+  fi
+  eval "$(read_system)"
+
+  case "${NETWORK_MODE:-2}" in
+    0) NET="Cloud managed" ;;
+    1) NET="WiFi client"; pidof hostapd >/dev/null 2>&1 && NET="Hotspot (no WiFi)" ;;
+    *) NET="Access point" ;;
+  esac
+  IP="$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')"
+
+  if pidof snx_rtsp_server >/dev/null 2>&1; then
+    STREAM='<i class="dot ok"></i>Running'
+  else
+    STREAM='<i class="dot err"></i>Stopped'
+  fi
+
+  SD='<i class="dot err"></i>Not found'; SD_SUB="Services need the card"
+  if [ -n "$DATA" ]; then
+    # shellcheck disable=SC2046
+    set -- $(df -k "$DATA" 2>/dev/null | awk 'END { printf "%.1f %.1f", $(NF-2) / 1048576, $(NF-4) / 1048576 }')
+    SD="$1 GB free"; SD_SUB="of $2 GB"
+  fi
+
+  CLOUD="Blocked"; CLOUD_SUB="Fully local"
+  [ "${DISABLE_CLOUD:-0}" = 1 ] || { CLOUD='<i class="dot warn"></i>Allowed'; CLOUD_SUB="Vendor apps can run"; }
+
+  tile "CPU load" "$CPU %" "Average $LOAD" "$CPU"
+  tile "Memory" "$MEM_USED MB used" "of $MEM_TOT MB" "$MEM_PCT"
+  tile "Video stream" "$STREAM" "$(esc "${RTSP_RES:-1920x1080}"), $(esc "${RTSP_FPS:-25}") fps"
+  tile "Network" "$NET" "${IP:-No address}"
+  tile "Running for" "$UP" "since the last restart"
+  tile "Camera time" "$(date +%H:%M)" "$(date +'%d %b %Y')"
+  tile "SD card" "$SD" "$SD_SUB"
+  tile "Cloud apps" "$CLOUD" "$CLOUD_SUB"
+}
+
+if [ "$F_part" = tiles ]; then tiles; exit 0; fi
+
+html_header "Status" status
+
+if [ ! -x /etc/fang_hacks.sh ]; then
+  echo "<div class=\"note\">$(icon alert)<span><b>FangHacks is not installed on the camera yet.</b> <a href=\"/cgi-bin/settings#maintenance\">Open Maintenance</a> to install it.</span></div>"
+fi
+
+cat <<'EOF'
+<style>
+.pv{position:relative;margin:0 auto 20px;max-width:min(100%,calc(60vh * 16 / 9))}
+.pv img{display:block;width:100%;aspect-ratio:16/9;object-fit:contain;border-radius:10px;background:#0b1220}
+.pv p{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;margin:0;padding:16px;text-align:center;color:var(--mut)}
+.pv p.old{background:rgba(11,18,32,.75);border-radius:10px;color:var(--txt)}
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:0 0 16px}
+.tile{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 10px;text-align:center;min-width:0}
+.tile dt{color:var(--mut);font-size:13px}
+.tile dd{margin:4px 0 0}
+.tile b,.tile small{display:block;overflow-wrap:anywhere}
+.tile b{font-size:18px}
+.tile meter{width:70%;height:8px;margin:2px 0}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px;vertical-align:1px}
+.dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.err{background:var(--err)}
+@media (max-width:720px){.tiles{grid-template-columns:repeat(2,1fr)}}
+</style>
+<div class="pv"><img id="pv" alt="Live camera preview"/><p id="pv_msg" role="status">Loading preview…</p></div>
+<dl class="tiles" id="tiles">
+EOF
+tiles
+echo '</dl>'
+
+HOSTADDR="${HTTP_HOST%%:*}"
+[ -n "$HOSTADDR" ] || HOSTADDR="$IP"
+AUTH_NOTE=""
+[ -n "$DATA" ] && [ -s "$DATA/etc/rtsp.auth" ] && AUTH_NOTE=" (login required)"
+HACKS="Installed"
+[ -x /etc/fang_hacks.sh ] || HACKS="Not installed"
+[ "${HACKS_ENABLED:-1}" = 1 ] || HACKS="$HACKS, off at startup"
+
+sec_open details home "Device details" "Stream address and versions" ""
+cat <<EOF
+<dl class="kv">
+<dt>Stream address</dt><dd><code>rtsp://$(esc "$HOSTADDR")/unicast</code>$AUTH_NOTE</dd>
+<dt>Camera name</dt><dd>$(esc "$(cat /etc/hostname 2>/dev/null)")</dd>
+<dt>FangHacks</dt><dd>$HACKS</dd>
+<dt>Time zone</dt><dd>$(esc "${TIMEZONE_NAME:-$(cat /etc/TZ 2>/dev/null)}")</dd>
+<dt>Camera firmware</dt><dd>$(sed -n '1s/.*=//p' /etc/os-release 2>/dev/null)</dd>
+<dt>Linux kernel</dt><dd>$(uname -r)</dd>
+</dl>
+EOF
+sec_close
+
+cat <<'EOF'
+<script>
+(function(){
+  // run f now and again <ms> after it finished, but only while the page is visible
+  function repeat(f){
+    var t, busy=false;
+    function go(){
+      if(busy||document.hidden) return;
+      busy=true; f(function(ms){ busy=false; clearTimeout(t); t=setTimeout(go,ms); });
+    }
+    document.addEventListener('visibilitychange',function(){ clearTimeout(t); go(); });
+    return go;
+  }
+  var img=document.getElementById('pv'), msg=document.getElementById('pv_msg');
+  repeat(function(next){
+    var p=new Image();
+    p.onload=function(){ img.src=p.src; msg.hidden=true; next(2500); };
+    p.onerror=function(){
+      msg.textContent='No picture. Is the video stream running?';
+      msg.className=img.src?'old':''; msg.hidden=false; next(5000);
+    };
+    p.src='/cgi-bin/snapshot?_='+Date.now();
+  })();
+  var tiles=document.getElementById('tiles');
+  setTimeout(repeat(function(next){
+    fetch('/cgi-bin/status?part=tiles').then(function(r){ return r.text(); }).then(function(h){
+      if(h.indexOf('<div class="tile">')===0) tiles.innerHTML=h;
+      next(8000);
+    }).catch(function(){ next(8000); });
+  }),8000);
+})();
+</script>
+EOF
+html_footer

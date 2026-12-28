@@ -1,0 +1,72 @@
+#!/bin/sh
+# =====================================================================
+# rc.local - late-stage boot script (flash).
+#
+# This must be SELF-SUFFICIENT: it runs on every boot and brings up the
+# local stack even if /etc/fang_hacks.sh on the flash is an older
+# version (e.g. from a previous installation).  It mounts the card
+# partitions and runs snx_autorun.sh / fang_hacks.sh from the card so
+# the current code is always used.
+# =====================================================================
+
+LOG=/tmp/hacks.log
+echo "$(date) - rc.local: boot stage" >> "$LOG"
+
+# Set serial-ish hostname as default
+if [ ! -f /etc/hostname ]; then
+  echo "fangcam" > /etc/hostname
+fi
+/bin/hostname -F /etc/hostname 2>/dev/null
+
+ifconfig lo up
+
+echo 45 > /proc/sys/net/ipv4/tcp_keepalive_time
+echo 3 > /proc/sys/net/ipv4/tcp_keepalive_probes
+echo 5 > /proc/sys/net/ipv4/tcp_keepalive_intvl
+
+# ------------------------------------------------------------------
+# Mount the card (vfat bootstrap + ext2 data), either mmc bus.
+# We must not depend on /etc/fang_hacks.sh or the hotplug being current.
+# ------------------------------------------------------------------
+P1=""
+for bus in mmcblk0 mmcblk1; do
+  dev="/dev/${bus}p1"
+  [ -e "$dev" ] || continue
+  mkdir -p "/media/${bus}p1"
+  mount "$dev" "/media/${bus}p1" 2>>"$LOG" || \
+    mount -t vfat -o rw "$dev" "/media/${bus}p1" 2>>"$LOG"
+  if [ -d "/media/${bus}p1/bootstrap" ]; then P1="/media/${bus}p1"; break; fi
+done
+for bus in mmcblk0 mmcblk1; do
+  dev="/dev/${bus}p2"
+  [ -e "$dev" ] || continue
+  mkdir -p "/media/${bus}p2"
+  mount "$dev" "/media/${bus}p2" 2>>"$LOG"
+  if [ -d "/media/${bus}p2/data" ]; then break; fi  # data partition found
+done
+echo "$(date) - rc.local: P1=$P1" >> "$LOG"
+
+# ------------------------------------------------------------------
+# Run the current stack.  Prefer the card's snx_autorun.sh (it owns
+# network + web UI); fall back to /etc/fang_hacks.sh (services).
+# ------------------------------------------------------------------
+AUTORUN_ACTIVE=0
+[ -e /tmp/www/.autorun_active ] && AUTORUN_ACTIVE=1
+
+if [ "$AUTORUN_ACTIVE" != 1 ] && [ -n "$P1" ] && [ -f "$P1/snx_autorun.sh" ]; then
+  echo "$(date) - rc.local: running snx_autorun.sh from $P1" >> "$LOG"
+  case "$P1" in
+    /media/mmcblk0p1) export MDEV=mmcblk0p1 ;;
+    /media/mmcblk1p1) export MDEV=mmcblk1p1 ;;
+  esac
+  sh "$P1/snx_autorun.sh" >> "$LOG" 2>&1
+  AUTORUN_ACTIVE=1
+fi
+
+if [ -x /etc/fang_hacks.sh ]; then
+  # services are started by fang_hacks.sh; it skips network/web when the
+  # autorun already handled them (marker file)
+  /etc/fang_hacks.sh >> "$LOG" 2>&1
+fi
+
+echo "$(date) - rc.local: done" >> "$LOG"

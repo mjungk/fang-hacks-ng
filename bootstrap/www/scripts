@@ -1,0 +1,204 @@
+#!/bin/sh
+# =====================================================================
+# scripts - services: state, start / stop and autostart, plus a list of
+# the startup tasks that are configured on other pages.
+# =====================================================================
+
+for _f in /tmp/www/cgi-bin/func.cgi ./func.cgi func.cgi /cgi-bin/func.cgi \
+          /media/mmcblk0p1/bootstrap/www/func.cgi
+do
+  if [ -e "$_f" ]; then
+    # shellcheck disable=SC1090
+    . "$_f"
+    break
+  fi
+done
+unset _f
+parse_query
+check_auth
+if [ "$AUTH_OK" -ne 1 ]; then
+  auth_denied_page
+  exit 0
+fi
+
+DATA="$(resolve_data_home)"
+SCRIPT_HOME="$DATA/etc/scripts"
+SERVICES_CONF="$DATA/etc/services.conf"   # ENABLE_* choices, read by the scripts
+TIME_CONF="$DATA/etc/time.conf"
+SERVICES="20-rtsp-server 21-ir-control 02-ntpd 11-dropbear 10-telnetd 12-ftpd"
+TASKS="00-stop-cloud 01-network 03-video 22-osd"
+
+# service_info <script> -> ICON NAME DESC MORE KEY WARN
+service_info()
+{
+  WARN=""
+  case "$1" in
+    20-rtsp-server) ICON=cam; NAME="Video stream (RTSP)"; KEY=ENABLE_RTSP
+      DESC="Live video for players and recorders"
+      MORE="Serves the live video on port 554, for example for VLC, Home Assistant or a network recorder. The preview on the Status page needs it too. If it crashes, it restarts by itself." ;;
+    21-ir-control) ICON=moon; NAME="Night vision"; KEY=ENABLE_IR_CONTROL
+      DESC="Infrared light and filter"
+      MORE="Watches the light sensor. When it gets dark it turns on the infrared LEDs, removes the infrared filter and switches to black and white." ;;
+    02-ntpd) ICON=clock; NAME="Time sync (NTP)"; KEY=NTP_ENABLED
+      DESC="Keeps the camera clock correct"
+      MORE="Gets the time from an internet time server. The camera has no clock battery, so without this the clock is wrong after every power cut. Server and time zone are under <a href=\"/cgi-bin/settings#time\">Settings</a>." ;;
+    11-dropbear) ICON=term; NAME="SSH"; KEY=ENABLE_SSH
+      DESC="Encrypted remote shell and file transfer"
+      MORE="Lets you log in as root on port 22 and copy files with SCP or SFTP. Recommended for remote access. Stopping it ends open SSH sessions." ;;
+    10-telnetd) ICON=term; NAME="Telnet"; KEY=ENABLE_TELNETD; WARN=1
+      DESC="Unencrypted remote shell"
+      MORE="Remote shell on port 2323 for emergencies. Passwords are sent in plain text, so anyone in the network can read them. Use SSH instead." ;;
+    12-ftpd) ICON=dir; NAME="FTP"; KEY=ENABLE_FTP; WARN=1
+      DESC="Unencrypted file transfer"
+      MORE="File access on port 21. It is not encrypted and gives access to the whole camera. Use SFTP through SSH instead." ;;
+    00-stop-cloud) NAME="Cloud blocker"; DESC="Stops the vendor cloud apps. Set under <a href=\"/cgi-bin/settings#general\">General</a>." ;;
+    01-network) NAME="Network"; DESC="Connects the WiFi or starts the hotspot. Set on the <a href=\"/cgi-bin/network\">Network</a> page." ;;
+    03-video) NAME="Picture orientation"; DESC="Flips the picture. Set under <a href=\"/cgi-bin/settings#video\">Video</a>." ;;
+    22-osd) NAME="On-screen display"; DESC="Draws the date and time. Set under <a href=\"/cgi-bin/settings#osd\">OSD</a>." ;;
+    *) ICON=code; NAME="$(esc "$1")"; KEY=""; DESC="Own script"; MORE="A script that was added to the SD card." ;;
+  esac
+}
+
+# Autostart is on when the script is executable and its switch is on
+autostart_on()
+{
+  [ -x "$SCRIPT_HOME/$1" ] || return 1
+  [ -n "$KEY" ] || return 0
+  eval "is_true \"\$$KEY\""
+}
+
+set_autostart()
+{
+  # $1 script  $2 0|1
+  service_info "$1"
+  if [ -z "$KEY" ]; then
+    if [ "$2" = 1 ]; then chmod a+x "$SCRIPT_HOME/$1"; else chmod a-x "$SCRIPT_HOME/$1"; fi
+    return
+  fi
+  _conf="$SERVICES_CONF"
+  [ "$KEY" = NTP_ENABLED ] && _conf="$TIME_CONF"
+  set_conf "$_conf" "$KEY" "$2" && { [ "$2" = 0 ] || chmod a+x "$SCRIPT_HOME/$1"; }
+}
+
+load_autostart()
+{
+  # shellcheck disable=SC1090
+  [ -f "$SERVICES_CONF" ] && . "$SERVICES_CONF"
+  [ -f "$TIME_CONF" ] && . "$TIME_CONF"
+  ENABLE_RTSP="${ENABLE_RTSP:-1}"
+  ENABLE_IR_CONTROL="${ENABLE_IR_CONTROL:-1}"
+  ENABLE_SSH="${ENABLE_SSH:-1}"
+  ENABLE_TELNETD="${ENABLE_TELNETD:-0}"
+  ENABLE_FTP="${ENABLE_FTP:-0}"
+  NTP_ENABLED="${NTP_ENABLED:-${ENABLE_NTP:-0}}"
+}
+
+# only plain names of existing scripts
+valid_script()
+{
+  case "$1" in ''|.*|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  [ -n "$DATA" ] && [ -f "$SCRIPT_HOME/$1" ]
+}
+
+MSG=""; MSG_CLS=ok; OPEN=""
+if [ "$REQUEST_METHOD" = POST ] && [ -n "$F_script" ]; then
+  if ! valid_script "$F_script"; then
+    MSG="Unknown service."; MSG_CLS=err
+  else
+    OPEN="$F_script"
+    f="$SCRIPT_HOME/$F_script"
+    service_info "$F_script"
+    case " $TASKS " in *" $F_script "*) F_cmd="" ;; esac
+    case "$F_cmd" in
+      start)   OUT="$(run_script sh "$f" start)" || MSG_CLS=err; MSG="$NAME started." ;;
+      stop)    OUT="$(run_script sh "$f" stop)"; MSG="$NAME stopped." ;;
+      restart) run_script sh "$f" stop >/dev/null; sleep 1
+               OUT="$(run_script sh "$f" start)" || MSG_CLS=err; MSG="$NAME restarted." ;;
+      autostart)
+        _on=0; [ "$F_autostart" = 1 ] && _on=1
+        if set_autostart "$F_script" "$_on"; then
+          MSG="$NAME will no longer start with the camera."
+          [ "$_on" = 1 ] && MSG="$NAME will start with the camera."
+        else
+          MSG="Could not write to the SD card."; MSG_CLS=err
+        fi ;;
+      *) MSG="Unknown command."; MSG_CLS=err ;;
+    esac
+    [ "$MSG_CLS" = err ] && [ -n "$OUT" ] && MSG="$NAME: $OUT"
+  fi
+fi
+
+html_headers
+html_header "Services" scripts
+
+if valid_script "$F_view"; then
+  echo "<div class=\"head\"><h1>$(esc "$F_view")</h1><a class=\"ib\" href=\"/cgi-bin/scripts\" aria-label=\"Close\" title=\"Close\">$(icon x)</a></div>"
+  echo "<pre class=\"log\">$(esc "$(cat "$SCRIPT_HOME/$F_view")")</pre>"
+  html_footer
+  exit 0
+fi
+
+[ -n "$MSG" ] && toast "$MSG_CLS" "$MSG"
+if [ -z "$DATA" ]; then
+  echo "<div class=\"note\">$(icon alert)<span>The data partition was not found. Is the SD card inserted?</span></div>"
+  html_footer
+  exit 0
+fi
+load_autostart
+
+cmd_button()
+{
+  # cmd_button <cmd> <icon> <label>
+  echo "<button class=\"btn\" type=\"submit\" name=\"cmd\" value=\"$1\" aria-label=\"$3\" title=\"$3\">$(icon "$2")</button>"
+}
+view_link() { echo "<a class=\"ib\" href=\"/cgi-bin/scripts?view=$1\" aria-label=\"Show script of $2\" title=\"Show script\">$(icon code)</a>"; }
+
+service()
+{
+  f="$SCRIPT_HOME/$1"
+  [ -f "$f" ] || return
+  service_info "$1"
+  STATE=""; BADGE=""
+  if grep -q '^status()' "$f"; then
+    if sh "$f" status >/dev/null 2>&1; then
+      STATE=on; BADGE='<span class="badge ok">Running</span>'
+      [ -n "$WARN" ] && BADGE='<span class="badge warn">Running</span>'
+    else
+      STATE=off; BADGE='<span class="badge">Stopped</span>'
+    fi
+  fi
+  AUTO=0; autostart_on "$1" && AUTO=1
+  _o=""; [ "$OPEN" = "$1" ] && _o=saved
+  sec_open "$1" "$ICON" "$NAME" "$DESC" "$BADGE" "$_o"
+  echo "<p>$MORE</p>"
+  echo "<form method=\"post\" action=\"/cgi-bin/scripts\"><input type=\"hidden\" name=\"script\" value=\"$1\"/><input type=\"hidden\" name=\"cmd\" value=\"autostart\"/>"
+  toggle autostart "$AUTO" "Start with the camera" "Applies from the next restart. Use the buttons below to start or stop it now." data-submit
+  echo '<noscript><button class="btn" type="submit">Save</button></noscript></form>'
+  echo "<form method=\"post\" action=\"/cgi-bin/scripts\" class=\"btns\"><input type=\"hidden\" name=\"script\" value=\"$1\"/>"
+  [ "$STATE" = on ] || cmd_button start play "Start $NAME"
+  if [ "$STATE" != off ]; then
+    cmd_button restart redo "Restart $NAME"
+    cmd_button stop stop "Stop $NAME"
+  fi
+  view_link "$1" "$NAME"
+  echo '</form>'
+  sec_close
+}
+
+for s in $SERVICES; do service "$s"; done
+# scripts the user added
+for f in "$SCRIPT_HOME"/*; do
+  s="${f##*/}"
+  case " $SERVICES $TASKS " in *" $s "*) continue ;; esac
+  valid_script "$s" && service "$s"
+done
+
+sec_open tasks sliders "Startup tasks" "Run once at startup and are set on other pages" ""
+for s in $TASKS; do
+  [ -f "$SCRIPT_HOME/$s" ] || continue
+  service_info "$s"
+  echo "<div class=\"task\"><span><b>$NAME</b><small>$DESC</small></span>$(view_link "$s" "$NAME")</div>"
+done
+sec_close
+
+html_footer

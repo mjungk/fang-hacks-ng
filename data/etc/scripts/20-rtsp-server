@@ -1,0 +1,176 @@
+#!/bin/sh
+# =====================================================================
+# 20-rtsp-server - local RTSP stream with a crash watchdog.
+#
+# The vendor snx_rtsp_server is known to exit on its own (client
+# disconnects, memory pressure, ...) leaving the stream dead until a
+# manual restart.  This script therefore runs the server under a tiny
+# wrapper that automatically restarts it, and logs to /tmp.
+#
+# Optional password protection: if a non-empty auth file exists at
+#   <data>/etc/rtsp.auth   (one "user:pass" line per user, mode 600)
+# the server requires RTSP digest authentication.  Without that file the
+# stream stays open (no auth).  This needs the patched snx_rtsp_server
+# (tools/rtsp-server) with the "-A <authfile>" option. The original one is
+# not started then: a protected stream must never run open.
+# =====================================================================
+# shellcheck disable=SC1091
+[ -f /etc/fang_hacks.cfg ] && . /etc/fang_hacks.cfg
+# autostart choices made on the Services page
+[ -f "${0%/*}/../services.conf" ] && . "${0%/*}/../services.conf"
+ENABLE_RTSP="${ENABLE_RTSP:-1}"
+PIDFILE="/var/run/rtsp-server.pid"
+WATCHPID="/var/run/rtsp-watchdog.pid"
+LOG="/tmp/rtsp-server.log"
+
+# Locate the data partition (mmcblk0 vs mmcblk1, and any mountpoint).
+find_data_home()
+{
+  if [ -n "${HACKS_HOME:-}" ] && [ -d "$HACKS_HOME/etc/scripts" ]; then
+    echo "$HACKS_HOME"; return 0
+  fi
+  for _m in /media/mmcblk0p2 /media/mmcblk1p2; do
+    [ -d "$_m/data/etc/scripts" ] && { echo "$_m/data"; return 0; }
+  done
+  _mp=$(awk '$2 ~ /^\/media\/mmcblk[01]p2$/ { print $2 "/data"; exit }' /proc/mounts 2>/dev/null)
+  [ -n "$_mp" ] && [ -d "$_mp/etc/scripts" ] && { echo "$_mp"; return 0; }
+  echo ""
+}
+
+DATA_HOME="$(find_data_home)"
+
+if command -v snx_rtsp_server >/dev/null 2>&1; then
+  RTSPSRV="$(command -v snx_rtsp_server)"
+elif [ -n "$DATA_HOME" ] && [ -x "$DATA_HOME/usr/bin/snx_rtsp_server" ]; then
+  RTSPSRV="$DATA_HOME/usr/bin/snx_rtsp_server"
+else
+  RTSPSRV="/media/mmcblk0p2/data/usr/bin/snx_rtsp_server"
+fi
+
+AUTHFILE=""
+if [ -n "$DATA_HOME" ] && [ -f "$DATA_HOME/etc/rtsp.auth" ] && [ -s "$DATA_HOME/etc/rtsp.auth" ]; then
+  AUTHFILE="$DATA_HOME/etc/rtsp.auth"
+fi
+
+# Settings -> Video (values in /etc/fang_hacks.cfg are only the defaults)
+# shellcheck disable=SC1090
+[ -n "$DATA_HOME" ] && [ -f "$DATA_HOME/etc/video.conf" ] && . "$DATA_HOME/etc/video.conf"
+RTSP_RES="${RTSP_RES:-1920x1080}"
+RTSP_FPS="${RTSP_FPS:-25}"
+RTSP_BITRATE="${RTSP_BITRATE:-4096}"
+RTSP_QUEUE="${RTSP_QUEUE:-4}"
+
+W=${RTSP_RES%%x*}; H=${RTSP_RES##*x}
+[ "$W" -ge 1 ] 2>/dev/null || W=1920
+[ "$H" -ge 1 ] 2>/dev/null || H=1080
+
+log() { echo "$(date) - 20-rtsp-server: $*" >> /tmp/hacks.log; }
+
+# /tmp is a RAM disk and the server prints ~100 lines per second, so the log
+# must be cut while the server runs.  It is opened in append mode, so
+# truncating it in place is safe.
+trim_log()
+{
+  [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 262144 ] || return 0
+  tail -c 32768 "$LOG" > "$LOG.tmp" && cat "$LOG.tmp" > "$LOG"
+  rm -f "$LOG.tmp"
+}
+
+start_server()
+{
+  [ -x "$RTSPSRV" ] || { echo "snx_rtsp_server not found"; log "binary missing: $RTSPSRV"; return 1; }
+  if [ -n "$AUTHFILE" ] && ! grep -q "RTSP auth file" "$RTSPSRV"; then
+    echo "this RTSP server does not support a password - not started"
+    log "not started: $AUTHFILE exists but $RTSPSRV has no password support"
+    return 1
+  fi
+  {
+    while :; do
+      echo "=== $(date): starting snx_rtsp_server (${W}x${H}, ${RTSP_FPS}fps, ${RTSP_BITRATE}kbps${AUTHFILE:+ auth:$AUTHFILE}) ===" >>"$LOG"
+      if [ -n "$AUTHFILE" ]; then
+        "$RTSPSRV" -W "$W" -H "$H" -F "$RTSP_FPS" -Q "$RTSP_QUEUE" -b "$RTSP_BITRATE" -a -A "$AUTHFILE" >>"$LOG" 2>&1 &
+      else
+        "$RTSPSRV" -W "$W" -H "$H" -F "$RTSP_FPS" -Q "$RTSP_QUEUE" -b "$RTSP_BITRATE" -a >>"$LOG" 2>&1 &
+      fi
+      srv=$!
+      n=0
+      while kill -0 "$srv" 2>/dev/null; do
+        sleep 5
+        n=$((n+1))
+        [ $((n % 6)) -eq 0 ] && trim_log
+      done
+      wait "$srv"
+      rc=$?
+      echo "=== $(date): server exited (rc=$rc) - restart in 5s ===" >>"$LOG"
+      trim_log
+      sleep 5
+    done
+  } &
+  echo $! > "$WATCHPID"
+  sleep 1
+  echo "RTSP server started (watchdog pid $(cat $WATCHPID))."
+  log "RTSP started ${W}x${H} ${RTSP_FPS}fps ${RTSP_BITRATE}kbps"
+  return 0
+}
+
+start()
+{
+  mkdir -p /var/run
+  if [ -f "$WATCHPID" ] && kill -0 "$(cat "$WATCHPID")" 2>/dev/null; then
+    echo "RTSP watchdog already running."
+    return 0
+  fi
+
+  # Re-apply the configured image orientation (cheap, idempotent).
+  # The camera mounts the encoder directly (capture path), so orientation
+  # must come from the sensor: /proc/isp/mirror-flip/mode.
+  case "${FLIP_MODE:-}" in
+    0|1|2|3)
+      if [ -e /proc/isp/mirror-flip/mode ]; then
+        echo "$FLIP_MODE" > /proc/isp/mirror-flip/mode 2>/dev/null
+      fi
+      ;;
+  esac
+
+  start_server
+}
+
+stop()
+{
+  if [ -f "$WATCHPID" ]; then
+    kill "$(cat "$WATCHPID")" 2>/dev/null
+    rm -f "$WATCHPID"
+  fi
+  killall snx_rtsp_server 2>/dev/null
+  rm -f "$PIDFILE"
+  echo "RTSP server stopped."
+}
+
+status()
+{
+  if [ -f "$WATCHPID" ] && kill -0 "$(cat "$WATCHPID")" 2>/dev/null; then
+    if pidof snx_rtsp_server >/dev/null 2>&1; then
+      echo "running (watchdog pid $(cat $WATCHPID))${AUTHFILE:+ [auth enabled]}"
+    else
+      echo "watchdog up, restarting died server"
+    fi
+    return 0
+  fi
+  echo "stopped"
+  return 1
+}
+
+# run at boot (no argument): only when autostart is on
+boot()
+{
+  [ "$ENABLE_RTSP" = 1 ] || { echo "RTSP: autostart is off"; return 0; }
+  start
+}
+
+case "$1" in
+  start)    start ;;
+  stop)     stop ;;
+  restart)  stop; sleep 1; start ;;
+  status)   status ;;
+  *)        boot ;;
+esac

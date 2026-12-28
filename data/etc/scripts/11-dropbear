@@ -1,0 +1,72 @@
+#!/bin/sh
+# =====================================================================
+# 11-dropbear - SSH server (port 22). Encrypted remote shell + sftp.
+#
+#  * host key is generated once and stored on the data partition so it
+#    does not change on every boot (no more "host key mismatch")
+#  * put your public key in
+#        /media/mmcblk0p2/data/etc/dropbear/authorized_keys
+#    to get password-free, key-based login as root.
+# =====================================================================
+# shellcheck disable=SC1091
+[ -f /etc/fang_hacks.cfg ] && . /etc/fang_hacks.cfg
+# autostart choices made on the Services page
+[ -f "${0%/*}/../services.conf" ] && . "${0%/*}/../services.conf"
+ENABLE_SSH="${ENABLE_SSH:-1}"
+
+DROP_HOME="${HACKS_HOME:-/media/mmcblk0p2/data}/etc/dropbear"
+AUTH_KEYS="$DROP_HOME/authorized_keys"
+DROPKEY="$DROP_HOME/dropbear_ecdsa_host_key"
+
+start()
+{
+  if pidof dropbear >/dev/null 2>&1; then echo "dropbear already running"; return 0; fi
+
+  [ -d "$DROP_HOME" ] || mkdir -p "$DROP_HOME"
+  chmod 700 "$DROP_HOME"
+
+  # persistent host key (first boot only)
+  if [ ! -f "$DROPKEY" ]; then
+    echo "Generating SSH hostkey (first boot)..."
+    if ! dropbearkey -t ecdsa -f "$DROPKEY" >/dev/null 2>&1; then
+      dropbearkey -t rsa -s 2048 -f "$DROPKEY" >/dev/null 2>&1
+    fi
+    chmod 600 "$DROPKEY"
+  fi
+
+  # install authorized_keys so key login works over reboots / re-apply
+  if [ -f "$AUTH_KEYS" ]; then
+    mkdir -p /root/.ssh 2>/dev/null
+    cp "$AUTH_KEYS" /root/.ssh/authorized_keys 2>/dev/null
+    chmod 700 /root/.ssh 2>/dev/null
+    chmod 600 /root/.ssh/authorized_keys 2>/dev/null
+  fi
+
+  if [ -f "$DROPKEY" ]; then
+    dropbear -p 22 -r "$DROPKEY" &
+  else
+    dropbear -p 22 -R &
+  fi
+  echo "dropbear started on port 22."
+}
+
+stop()  { killall dropbear 2>/dev/null; }
+
+status()
+{
+  if pidof dropbear >/dev/null 2>&1; then echo "running"; return 0; else echo "stopped"; return 1; fi
+}
+
+# run at boot (no argument): only when autostart is on
+boot()
+{
+  [ "$ENABLE_SSH" = 1 ] || { echo "dropbear: autostart is off"; return 0; }
+  start
+}
+
+case "$1" in
+  start)   start ;;
+  stop)    stop ;;
+  status)  status ;;
+  *)       boot ;;
+esac

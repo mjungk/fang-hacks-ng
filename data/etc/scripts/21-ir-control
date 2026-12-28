@@ -1,0 +1,44 @@
+#!/bin/sh
+# =====================================================================
+# 21-ir-control - IR cut filter + IR-LED control for day/night.
+# Uses the vendor helper if present, otherwise the small builtin loop.
+# =====================================================================
+# shellcheck disable=SC1091
+[ -f /etc/fang_hacks.cfg ] && . /etc/fang_hacks.cfg
+# autostart choices made on the Services page
+[ -f "${0%/*}/../services.conf" ] && . "${0%/*}/../services.conf"
+ENABLE_IR_CONTROL="${ENABLE_IR_CONTROL:-1}"
+
+SCRIPT="$(command -v fang-ir-control.sh 2>/dev/null || true)"
+[ -n "$SCRIPT" ] || SCRIPT="${HACKS_HOME:-/media/mmcblk0p2/data}/usr/bin/fang-ir-control.sh"
+
+start()
+{
+  if [ -x "$SCRIPT" ]; then
+    echo "Starting IR control ($SCRIPT)"
+    "$SCRIPT" </dev/null >> /tmp/hacks.log 2>&1 &
+  else
+    echo "IR control helper not found"
+  fi
+}
+
+stop()  { killall fang-ir-control.sh 2>/dev/null; }
+
+status()
+{
+  if pidof fang-ir-control.sh >/dev/null 2>&1; then echo "running"; return 0; else echo "stopped"; return 1; fi
+}
+
+# run at boot (no argument): only when autostart is on
+boot()
+{
+  [ "$ENABLE_IR_CONTROL" = 1 ] || { echo "IR control: autostart is off"; return 0; }
+  start
+}
+
+case "$1" in
+  start)   start ;;
+  stop)    stop ;;
+  status)  status ;;
+  *)       boot ;;
+esac

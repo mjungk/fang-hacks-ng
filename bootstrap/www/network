@@ -1,0 +1,314 @@
+#!/bin/sh
+# =====================================================================
+# network - WiFi client / access point / cloud mode in a single form.
+# Saving writes the changed parts and restarts the network if needed.
+# =====================================================================
+
+for _f in /tmp/www/cgi-bin/func.cgi ./func.cgi func.cgi /cgi-bin/func.cgi \
+          /media/mmcblk0p1/bootstrap/www/func.cgi
+do
+  if [ -e "$_f" ]; then
+    # shellcheck disable=SC1090
+    . "$_f"
+    break
+  fi
+done
+unset _f
+parse_query
+check_auth
+if [ "$AUTH_OK" -ne 1 ]; then
+  auth_denied_page
+  exit 0
+fi
+
+CFG=/etc/fang_hacks.cfg
+DATA="$(resolve_data_home)"
+CFG_CLIENT="$DATA/etc/wpa_supplicant.conf"
+CFG_AP="$DATA/etc/hostapd.conf"
+CFG_NET="$DATA/etc/network.conf"
+NET_SCRIPT="$DATA/etc/scripts/01-network"
+FALLBACK_MIN=30
+FALLBACK_MAX=600
+
+# ---------------------------------------------------------------------
+# WiFi credentials may contain characters such as [ ] \ ; " ', so they
+# must NOT be stripped.  They are only passed as quoted variables or
+# written from a here-document (never eval'd).  In wpa_supplicant.conf the
+# ssid is an escaped string, the psk is taken verbatim between the quotes.
+# hostapd.conf takes both verbatim.
+# ---------------------------------------------------------------------
+has_linebreak()
+{
+  case "$1" in *"
+"*|*"$(printf '\r')"*) return 0 ;; esac
+  return 1
+}
+
+wpa_escape_ssid()
+{
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+wpa_unescape_ssid()
+{
+  printf '%s' "$1" | sed 's/\\\\/\\/g; s/\\"/"/g'
+}
+
+load_network()
+{
+  # shellcheck disable=SC1090
+  [ -f "$CFG" ] && . "$CFG"
+  NETWORK_MODE="${NETWORK_MODE:-2}"
+  DISABLE_CLOUD="${DISABLE_CLOUD:-0}"
+  AP_FALLBACK_SEC=""
+  [ -f "$CFG_NET" ] && . "$CFG_NET"
+  AP_FALLBACK_SEC="${AP_FALLBACK_SEC:-90}"
+
+  WIFI_SSID="$(sed -n 's/^[[:space:]]*ssid="\(.*\)"/\1/p' "$CFG_CLIENT" 2>/dev/null | head -n 1)"
+  WIFI_SSID="$(wpa_unescape_ssid "$WIFI_SSID")"
+  WIFI_KEY="$(sed -n 's/^[[:space:]]*psk="\(.*\)"/\1/p' "$CFG_CLIENT" 2>/dev/null | head -n 1)"
+  # the placeholder of a fresh card
+  [ "$WIFI_SSID" = XXXXXXXXX ] && { WIFI_SSID=""; WIFI_KEY=""; }
+
+  AP_SSID="$(sed -n 's/^ssid=//p' "$CFG_AP" 2>/dev/null | head -n 1)"
+  AP_KEY="$(sed -n 's/^wpa_passphrase=//p' "$CFG_AP" 2>/dev/null | head -n 1)"
+  AP_CH="$(sed -n 's/^channel=//p' "$CFG_AP" 2>/dev/null | head -n 1)"
+  AP_CH="${AP_CH:-6}"
+  AP_ADDR="$(sed -n 's/^opt[[:space:]]*router[[:space:]]*//p' "$DATA/etc/udhcpd.conf" 2>/dev/null | head -n 1)"
+  AP_ADDR="${AP_ADDR:-192.168.42.1}"
+}
+
+# Nearby networks as buttons, strongest first, each name once
+scan_list()
+{
+  iwlist wlan0 scan 2>/dev/null | awk '
+    /ESSID:"/ { s = $0; sub(/^[^"]*"/, "", s); sub(/"[^"]*$/, "", s) }
+    /Quality[=:]/ {
+      q = $0; sub(/.*Quality[=:]/, "", q); split(q, a, /[\/ ]/)
+      p = a[2] + 0 ? int(100 * a[1] / a[2]) : a[1] + 0
+      if (s != "" && p > best[s]) best[s] = p
+      s = ""
+    }
+    END { for (s in best) print best[s] "\t" s }' | sort -rn | head -n 15 |
+  sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g' |
+  while IFS="$(printf '\t')" read -r _q _s; do
+    echo "<button type=\"button\" class=\"btn\" data-ssid=\"$_s\"><span>$_s</span><small>$_q %</small></button>"
+  done
+}
+
+write_client_conf()
+{
+  # $1 ssid  $2 passphrase
+  _ssid="$(wpa_escape_ssid "$1")"
+  ( umask 077; cat > "$CFG_CLIENT.tmp" <<EOF
+ctrl_interface=/var/run/wpa_supplicant
+ctrl_interface_group=0
+ap_scan=1
+
+network={
+	ssid="$_ssid"
+	key_mgmt=WPA-PSK
+	pairwise=CCMP TKIP
+	group=CCMP TKIP
+	psk="$2"
+	scan_ssid=1
+	priority=2
+}
+EOF
+  ) && mv "$CFG_CLIENT.tmp" "$CFG_CLIENT"
+}
+
+write_ap_conf()
+{
+  # $1 ssid  $2 passphrase  $3 channel
+  ( umask 077; cat > "$CFG_AP.tmp" <<EOF
+interface=wlan0
+ctrl_interface=/var/run/hostapd
+driver=rtl871xdrv
+ssid=$1
+beacon_int=100
+hw_mode=g
+channel=$3
+ieee80211n=1
+wme_enabled=1
+ht_capab=[SHORT-GI-20][SHORT-GI-40]
+max_num_sta=8
+auth_algs=1
+wpa=2
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_passphrase=$2
+ignore_broadcast_ssid=0
+EOF
+  ) && mv "$CFG_AP.tmp" "$CFG_AP"
+}
+
+# check_wifi <label> <ssid> <passphrase>
+check_wifi()
+{
+  if [ -z "$2" ]; then MSG="Please enter the $1 name."; return 1; fi
+  if [ ${#3} -lt 8 ] || [ ${#3} -gt 63 ]; then MSG="The $1 password must have 8 to 63 characters."; return 1; fi
+  if has_linebreak "$2$3"; then MSG="Line breaks are not allowed."; return 1; fi
+}
+
+save_network()
+{
+  [ -n "$DATA" ] || { MSG="The data partition was not found. Is the SD card inserted?"; return 1; }
+  mode="$F_mode"
+  case "$mode" in
+    1|2) ;;
+    0) [ "$DISABLE_CLOUD" = 0 ] || { MSG="The cloud apps are blocked."; return 1; } ;;
+    *) MSG="Unknown network mode."; return 1 ;;
+  esac
+  wkey="$F_wifi_key"; is_stars "$wkey" && wkey="$WIFI_KEY"
+  akey="$F_ap_key";   is_stars "$akey" && akey="$AP_KEY"
+
+  # WiFi details may stay empty while the camera runs its own hotspot
+  if [ "$mode" != 2 ] || [ -n "$F_wifi_ssid" ]; then
+    check_wifi "WiFi" "$F_wifi_ssid" "$wkey" || return 1
+  fi
+  check_wifi "hotspot" "$F_ap_ssid" "$akey" || return 1
+  case "$F_ap_channel" in [1-9]|1[0-3]) ;; *) MSG="Unknown channel."; return 1 ;; esac
+  case "$F_fallback" in ''|*[!0-9]*|????*) F_fallback=0 ;; esac
+  if [ "$F_fallback" -lt "$FALLBACK_MIN" ] || [ "$F_fallback" -gt "$FALLBACK_MAX" ]; then
+    MSG="The waiting time must be between $FALLBACK_MIN and $FALLBACK_MAX seconds."; return 1
+  fi
+
+  restart=0
+  [ "$mode" = "$NETWORK_MODE" ] || restart=1
+  if [ -n "$F_wifi_ssid" ] && [ "$F_wifi_ssid$wkey" != "$WIFI_SSID$WIFI_KEY" ]; then
+    write_client_conf "$F_wifi_ssid" "$wkey" || { MSG="Could not write to the SD card."; return 1; }
+    [ "$mode" = 1 ] && restart=1
+  fi
+  if [ "$F_ap_ssid/$akey/$F_ap_channel" != "$AP_SSID/$AP_KEY/$AP_CH" ]; then
+    write_ap_conf "$F_ap_ssid" "$akey" "$F_ap_channel" || { MSG="Could not write to the SD card."; return 1; }
+    [ "$mode" = 2 ] && restart=1
+  fi
+  if [ "$F_fallback" != "$AP_FALLBACK_SEC" ]; then
+    set_conf "$CFG_NET" AP_FALLBACK_SEC "$F_fallback" || { MSG="Could not write to the SD card."; return 1; }
+    [ "$mode" = 1 ] && restart=1
+  fi
+  if [ "$mode" = 0 ]; then
+    printf '%s' "$F_wifi_ssid" > /etc/config/.wifissid
+    printf '%s' "$wkey" > /etc/config/.wifipasswd
+  fi
+  set_conf "$CFG" NETWORK_MODE "$mode" || { MSG="Could not write $CFG."; return 1; }
+
+  if [ "$restart" = 0 ]; then MSG="Network settings saved."; return 0; fi
+  case "$mode" in
+    0) MSG="Saved. Restart the camera so that the vendor apps take over the network." ;;
+    1) MSG="Saved. The camera now joins \"$F_wifi_ssid\" and this page loses its connection.
+Look up the new address of \"$(cat /etc/hostname 2>/dev/null)\" in your router. If the WiFi cannot be reached, the hotspot \"$F_ap_ssid\" is back after about $F_fallback seconds at http://$AP_ADDR" ;;
+    2) MSG="Saved. The camera now starts its hotspot and this page loses its connection.
+Connect to \"$F_ap_ssid\" and open http://$AP_ADDR" ;;
+  esac
+  # delayed, so that this page still reaches the browser
+  [ "$mode" = 0 ] || ( sleep 3; sh "$NET_SCRIPT" restart ) >> /tmp/hacks.log 2>&1 < /dev/null &
+}
+
+if [ "$F_part" = scan ]; then html_headers; scan_list; exit 0; fi
+
+load_network
+MSG=""; MSG_CLS=ok
+if [ "$REQUEST_METHOD" = POST ] && [ "$F_form" = network ]; then
+  save_network || MSG_CLS=err
+  load_network
+fi
+
+# ---------------------------------------------------------------------
+# page
+# ---------------------------------------------------------------------
+IP="$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')"
+IP="${IP:-No address}"
+if pidof hostapd >/dev/null 2>&1; then
+  STATE="Hotspot active"
+  [ "$NETWORK_MODE" = 1 ] && STATE="Hotspot active, WiFi not available"
+elif [ "$NETWORK_MODE" = 1 ]; then STATE="WiFi client"
+else STATE="Managed by vendor apps"; fi
+
+H_WIFI="$(esc "$WIFI_SSID")"
+H_AP="$(esc "$AP_SSID")"
+
+html_headers
+html_header "Network" network
+[ -n "$MSG" ] && toast "$MSG_CLS" "$MSG"
+rescue_notice "The camera returns to access point mode at the next restart. WiFi and hotspot details are kept."
+
+echo '<form method="post" action="/cgi-bin/network"><input type="hidden" name="form" value="network"/>'
+
+sec_open connection wifi "Connection" "$STATE" "$IP" open
+echo '<div class="field"><label for="mode">Network mode</label><select id="mode" name="mode">'
+option 1 "$NETWORK_MODE" "WiFi client: join an existing WiFi"
+option 2 "$NETWORK_MODE" "Access point: create a separate hotspot"
+if [ "$DISABLE_CLOUD" = 0 ] || [ "$NETWORK_MODE" = 0 ]; then
+  option 0 "$NETWORK_MODE" "Cloud: managed by the vendor apps"
+fi
+echo '</select><small>Use WiFi client for daily use at home. The access point needs no other network, but devices must connect directly to the camera.</small></div>'
+sec_close
+
+sec_open wifi wifi "WiFi" "The network the camera joins as a client" "${H_WIFI:-Not set up}"
+cat <<EOF
+<div class="cols"><div class="field"><label for="wifi_ssid">Network name (SSID)</label>
+<input type="text" id="wifi_ssid" name="wifi_ssid" value="$H_WIFI" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false"/></div>
+EOF
+pw_field wifi_key "Password" "$WIFI_KEY" 'minlength="8" maxlength="63"'
+cat <<EOF
+</div>
+<div class="field"><button type="button" class="btn" id="scan">$(icon wifi)Find networks</button>
+<div id="nets" class="nets" aria-live="polite"></div></div>
+<div class="field"><label for="fallback">Start hotspot without WiFi after (seconds)</label>
+<input type="number" id="fallback" name="fallback" min="$FALLBACK_MIN" max="$FALLBACK_MAX" value="$(esc "$AP_FALLBACK_SEC")" inputmode="numeric" required/>
+<small>$FALLBACK_MIN to $FALLBACK_MAX. If the WiFi cannot be reached for this long, the camera opens its hotspot so that you can still get in.
+It looks for the WiFi every 5 minutes and rejoins it when nobody is connected to the hotspot.</small></div>
+EOF
+sec_close
+
+sec_open ap ap "Access point" "The hotspot of the camera, also used when the WiFi fails" "$H_AP"
+cat <<EOF
+<div class="cols"><div class="field"><label for="ap_ssid">Hotspot name (SSID)</label>
+<input type="text" id="ap_ssid" name="ap_ssid" value="$H_AP" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false" required/></div>
+EOF
+pw_field ap_key "Password" "$AP_KEY" 'minlength="8" maxlength="63" required'
+echo '<div class="field"><label for="ap_channel">Channel</label><select id="ap_channel" name="ap_channel">'
+for _c in 1 2 3 4 5 6 7 8 9 10 11 12 13; do option "$_c" "$AP_CH" "$_c"; done
+echo '</select><small>Change it if the hotspot is slow. 1, 6 and 11 overlap the least.</small></div></div>'
+[ "$AP_KEY" = FangHacks-ChangeMe ] && echo "<div class=\"note\">$(icon alert)<span>The hotspot still uses the default password. Please choose your own.</span></div>"
+sec_close
+
+cat <<'EOF'
+<button class="btn btn-p save" type="submit">Save and apply</button>
+</form>
+<style>
+.nets{display:flex;flex-direction:column;gap:6px;margin-top:10px}
+.nets:empty{display:none}
+.nets .btn{justify-content:space-between;text-align:left;font-weight:400;overflow-wrap:anywhere}
+.nets small{margin:0;white-space:nowrap}
+</style>
+<script>
+(function(){
+  var b=document.getElementById('scan'), n=document.getElementById('nets'), s=document.getElementById('wifi_ssid');
+  b.onclick=function(){
+    b.disabled=true; n.textContent='Searching…';
+    fetch('/cgi-bin/network?part=scan').then(function(r){ return r.text(); }).then(function(h){
+      if(h.trim()) n.innerHTML=h; else n.textContent='No networks found. Please try again.';
+    }).catch(function(){ n.textContent='The search failed. Please try again.'; })
+    .then(function(){ b.disabled=false; });
+  };
+  n.onclick=function(e){
+    var c=e.target.closest('[data-ssid]');
+    if(!c) return;
+    s.value=c.getAttribute('data-ssid'); n.textContent='';
+    document.getElementById('wifi_key').focus();
+  };
+  // a WiFi name and password are only needed to join one
+  var m=document.getElementById('mode');
+  m.addEventListener('change',upd); upd();
+  function upd(){
+    var on=m.value!=='2';
+    s.required=on; document.getElementById('wifi_key').required=on;
+    if(on&&!s.value) document.getElementById('wifi').open=true;
+  }
+})();
+</script>
+EOF
+html_footer

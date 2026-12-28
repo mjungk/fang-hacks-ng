@@ -1,0 +1,61 @@
+--- a/RTSPServer.cpp
++++ b/RTSPServer.cpp
+@@ -988,26 +988,41 @@
+ 		printf("RTSP DESCRIBE received\n");
+ 	handleCmd_DESCRIBE(urlPreSuffix, urlSuffix, (char const*)fRequestBuffer);
+       } else if (strcmp(cmdName, "SETUP") == 0) {
+-		printf("RTSP SETUP received\n");
+-	if (!requestIncludedSessionId) {
+-	  // No session id was present in the request.  So create a new "RTSPClientSession" object
+-	  // for this request.  Choose a random (unused) 32-bit integer for the session id
+-	  // (it will be encoded as a 8-digit hex number).  (We avoid choosing session id 0,
+-	  // because that has a special use (by "OnDemandServerMediaSubsession").)
+-	  u_int32_t sessionId;
+-	  do {
+-	    sessionId = (u_int32_t)our_random32();
+-	    sprintf(sessionIdStr, "%08X", sessionId);
+-	  } while (sessionId == 0 || fOurServer.fClientSessions->Lookup(sessionIdStr) != NULL);
+-	  clientSession = fOurServer.createNewClientSession(sessionId);
+-	  fOurServer.fClientSessions->Add(sessionIdStr, clientSession);
++	printf("RTSP SETUP received\n");
++	// Require authentication for a "SETUP" command - both new sessions and
++	// re-SETUPs (a request carrying an existing "Session:" id).  Upstream
++	// live555 only checked "DESCRIBE" here, so a client that knew the stream
++	// URL could open a working session and watch it without any credentials.
++	char urlTotalSuffix[2*RTSP_PARAM_STRING_MAX];
++	    // enough space for urlPreSuffix/urlSuffix'\0'
++	urlTotalSuffix[0] = '\0';
++	if (urlPreSuffix[0] != '\0') {
++	  strcat(urlTotalSuffix, urlPreSuffix);
++	  strcat(urlTotalSuffix, "/");
+ 	}
+-	if (clientSession != NULL) {
+-	  clientSession->handleCmd_SETUP(this, urlPreSuffix, urlSuffix, (char const*)fRequestBuffer);
+-	  playAfterSetup = clientSession->fStreamAfterSETUP;
+-	} else {
++	strcat(urlTotalSuffix, urlSuffix);
++	if (authenticationOK("SETUP", urlTotalSuffix, (char const*)fRequestBuffer)) {
++	  if (!requestIncludedSessionId) {
++	    // No session id was present in the request.  So create a new "RTSPClientSession" object
++	    // for this request.  Choose a random (unused) 32-bit integer for the session id
++	    // (it will be encoded as a 8-digit hex number).  (We avoid choosing session id 0,
++	    // because that has a special use (by "OnDemandServerMediaSubsession").)
++	    u_int32_t sessionId;
++	    do {
++	      sessionId = (u_int32_t)our_random32();
++	      sprintf(sessionIdStr, "%08X", sessionId);
++	    } while (sessionId == 0 || fOurServer.fClientSessions->Lookup(sessionIdStr) != NULL);
++	    clientSession = fOurServer.createNewClientSession(sessionId);
++	    fOurServer.fClientSessions->Add(sessionIdStr, clientSession);
++	  }
++	  if (clientSession != NULL) {
++	    clientSession->handleCmd_SETUP(this, urlPreSuffix, urlSuffix, (char const*)fRequestBuffer);
++	    playAfterSetup = clientSession->fStreamAfterSETUP;
++	  } else {
+ 	    handleCmd_sessionNotFound();
++	  }
+ 	}
++	// else: authenticationOK() already sent a "401 Unauthorized" response.
+       } else if (strcmp(cmdName, "TEARDOWN") == 0
+ 		 || strcmp(cmdName, "PLAY") == 0
+ 		 || strcmp(cmdName, "PAUSE") == 0

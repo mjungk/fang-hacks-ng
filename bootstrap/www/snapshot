@@ -1,0 +1,159 @@
+#!/bin/sh
+# =====================================================================
+# snapshot - return the current camera picture as a JPEG.
+#
+# The picture is grabbed on demand by snx_jpeg, which attaches to the
+# encoder stream that snx_rtsp_server keeps running ("capture path") and
+# hardware-encodes one MJPEG frame.  It never touches the sensor/ISP, so
+# the RTSP stream keeps running untouched.
+#
+#  * Same optional web password (WEB_PASSWORD) as the other pages.
+#  * Requires the RTSP server to be running; returns 503 otherwise.
+#  * Preview is half the configured RTSP resolution (e.g. 960x540 for
+#    1920x1080), JPEG quality q=60 -> ~25-30 KB per frame, ~0.3 s.
+#  * A 2 second cache and a lock mean concurrent requests / multiple open
+#    browser tabs only trigger one grab.
+# =====================================================================
+
+for _f in /tmp/www/cgi-bin/func.cgi ./func.cgi func.cgi /cgi-bin/func.cgi \
+          /media/mmcblk0p1/bootstrap/www/func.cgi
+do
+  if [ -e "$_f" ]; then
+    # shellcheck disable=SC1090
+    . "$_f"
+    break
+  fi
+done
+unset _f
+
+parse_query
+check_auth
+
+http_error()
+{
+  # $1 = status line, $2 = plain-text message
+  echo "Status: $1"
+  echo "Content-type: text/plain"
+  echo "Cache-Control: no-store"
+  echo ""
+  echo "$2"
+  exit 0
+}
+
+if [ "$AUTH_OK" -ne 1 ]; then
+  http_error "403 Forbidden" "Authentication required."
+fi
+
+DATA_HOME="$(resolve_data_home)"
+if [ -z "$DATA_HOME" ]; then
+  http_error "503 Service Unavailable" "Data partition not found."
+fi
+# shellcheck disable=SC1091
+[ -f "$DATA_HOME/etc/video.conf" ] && . "$DATA_HOME/etc/video.conf"
+JPEG_BIN="$DATA_HOME/usr/bin/snx_jpeg"
+if [ ! -x "$JPEG_BIN" ]; then
+  http_error "503 Service Unavailable" "Preview helper snx_jpeg is not installed."
+fi
+
+# Without the running RTSP encoder stream there is nothing to tap.
+if ! pidof snx_rtsp_server >/dev/null 2>&1; then
+  http_error "503 Service Unavailable" "RTSP stream is not running."
+fi
+
+# Preview size = half the configured RTSP resolution, even dimensions.
+RW=1920; RH=1080
+case "${RTSP_RES:-}" in
+  *x*)
+    _w="${RTSP_RES%%x*}"; _h="${RTSP_RES##*x}"
+    case "${_w}${_h}" in
+      ''|*[!0-9]*) ;;
+      *) RW="$_w"; RH="$_h" ;;
+    esac
+    ;;
+esac
+unset _w _h
+PW=$((RW / 2)); PH=$((RH / 2))
+[ $((PW % 2)) -eq 0 ] || PW=$((PW - 1))
+[ $((PH % 2)) -eq 0 ] || PH=$((PH - 1))
+[ "$PW" -ge 64 ] || PW=64
+[ "$PH" -ge 64 ] || PH=64
+
+PREVIEW="/tmp/preview.jpg"
+STAMP="/tmp/preview.stamp"
+LOCK="/tmp/preview.lock"
+CACHE_SEC=2
+
+is_fresh()
+{
+  [ -s "$PREVIEW" ] && [ -f "$STAMP" ] || return 1
+  _s=$(cat "$STAMP" 2>/dev/null)
+  case "$_s" in ''|*[!0-9]*) return 1 ;; esac
+  _n=$(date +%s)
+  [ "$_n" -ge "$_s" ] && [ $((_n - _s)) -le "$CACHE_SEC" ]
+}
+
+acquire_lock()
+{
+  _tries=0
+  while [ "$_tries" -lt 4 ]; do
+    if mkdir "$LOCK" 2>/dev/null; then
+      echo "$$" > "$LOCK/pid"
+      return 0
+    fi
+    # Lock held: clean it up only if its owner is no longer alive.
+    _lp=$(cat "$LOCK/pid" 2>/dev/null)
+    if [ -n "$_lp" ] && ! kill -0 "$_lp" 2>/dev/null; then
+      mv "$LOCK" "$LOCK.stale.$$" 2>/dev/null && rm -rf "$LOCK.stale.$$" 2>/dev/null
+    else
+      return 1
+    fi
+    _tries=$((_tries + 1))
+  done
+  return 1
+}
+
+if ! is_fresh; then
+  if acquire_lock; then
+    trap 'rm -rf "$LOCK" 2>/dev/null' 0 1 2 15
+    if ! is_fresh; then
+      rm -f "$PREVIEW"
+      LD_LIBRARY_PATH="$DATA_HOME/lib:$DATA_HOME/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+      export LD_LIBRARY_PATH
+      "$JPEG_BIN" -o "$PREVIEW" -W "$PW" -H "$PH" -q 60 -f 10 -n 1 -t 4 >/dev/null 2>&1 &
+      _pid=$!
+      _n=0
+      while kill -0 "$_pid" 2>/dev/null && [ "$_n" -lt 45 ]; do
+        usleep 100000
+        _n=$((_n + 1))
+      done
+      if kill -0 "$_pid" 2>/dev/null; then
+        kill -9 "$_pid" 2>/dev/null
+      fi
+      wait "$_pid" 2>/dev/null
+      # file is written atomically (tmp + rename), so its presence means complete
+      if [ -s "$PREVIEW" ]; then
+        date +%s > "$STAMP"
+      fi
+    fi
+    trap - 0 1 2 15
+    rm -rf "$LOCK" 2>/dev/null
+  else
+    # Another request is grabbing a frame - wait briefly for it.
+    _n=0
+    while [ -d "$LOCK" ] && [ "$_n" -lt 30 ]; do
+      usleep 100000
+      _n=$((_n + 1))
+    done
+  fi
+fi
+
+if is_fresh; then
+  echo "Content-type: image/jpeg"
+  echo "Cache-Control: no-store, no-cache, must-revalidate, max-age=0"
+  echo "Pragma: no-cache"
+  echo "Content-Length: $(wc -c < "$PREVIEW")"
+  echo ""
+  cat "$PREVIEW"
+else
+  http_error "503 Service Unavailable" "Preview not available."
+fi

@@ -1,0 +1,77 @@
+#!/bin/sh
+# =====================================================================
+# sdcard - hotplug handler installed to /etc/hotplug/sdcard
+#
+# Runs whenever the kernel/e2fs hotplug reports an sd-card event.
+# The job is simple: mount the partition, and if it contains
+# snx_autorun.sh (the vfat bootstrap partition) run it.  Everything else
+# is handled by snx_autorun.sh itself.
+#
+# This deliberately avoids lsblk/blkid/fdisk - the camera busybox may
+# not have them, and a failed detection must not silently stop the
+# autorun.
+# =====================================================================
+
+LOG=/tmp/hacks.log
+log() { echo "$(date) - sdcard: $*" >> "$LOG"; }
+
+add()
+{
+  [ -z "$MDEV" ] && exit 0
+  log "add: $MDEV"
+
+  mkdir -p "/media/$MDEV"
+
+  # Try to mount.  mount(8) can auto-detect vfat/ext2 etc.; if it is
+  # already mounted (e.g. by the vendor firmware) the error is harmless.
+  # -o rw for vfat is enough; ext2 auto-detects.
+  mount "/dev/$MDEV" "/media/$MDEV" >>"$LOG" 2>&1 \
+    || mount -t vfat -o rw "/dev/$MDEV" "/media/$MDEV" >>"$LOG" 2>&1
+
+  echo "1" > "/tmp/$MDEV"
+  echo "1" > /tmp/guozhixin
+
+  # THE critical step: if this partition is the bootstrap (vfat) one,
+  # run the autorun.  This must happen even if our mount above failed
+  # (the vendor firmware may mount it itself).
+  if [ -e "/media/$MDEV/snx_autorun.sh" ]; then
+    log "running snx_autorun.sh from $MDEV"
+    echo "find snx_autorun.sh" > /dev/console
+    sh "/media/$MDEV/snx_autorun.sh" >>"$LOG" 2>&1
+  else
+    log "no snx_autorun.sh on $MDEV (not the bootstrap partition?)"
+  fi
+
+  # also probe the other mmc bus in case this firmware reorders devices
+  case "$MDEV" in
+    mmcblk0p1)
+      OTHER=/media/mmcblk1p1
+      ;;
+    mmcblk1p1)
+      OTHER=/media/mmcblk0p1
+      ;;
+  esac
+  if [ -n "$OTHER" ] && [ -e "$OTHER/snx_autorun.sh" ]; then
+    log "running snx_autorun.sh from $OTHER (alternate bus)"
+    sh "$OTHER/snx_autorun.sh" >>"$LOG" 2>&1
+  fi
+
+  exit 0
+}
+
+remove()
+{
+  [ -z "$MDEV" ] && exit 0
+  log "remove: $MDEV"
+  umount "/dev/$MDEV" 2>/dev/null
+  rm -rf "/media/$MDEV"
+  rm -f "/tmp/$MDEV"
+  rm -f /tmp/guozhixin
+  exit 0
+}
+
+case "$ACTION" in
+  add)    add ;;
+  remove) remove ;;
+esac
+exit 0

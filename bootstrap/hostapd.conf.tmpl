@@ -1,0 +1,23 @@
+interface=wlan0
+ctrl_interface=/var/run/hostapd
+driver=rtl871xdrv
+ssid=FangHacks-AP
+beacon_int=100
+hw_mode=g
+channel=6
+ieee80211n=1
+wme_enabled=1
+ht_capab=[SHORT-GI-20][SHORT-GI-40]
+max_num_sta=8
+auth_algs=1
+
+# --- Access Point configuration ------------------------------------
+# IMPORTANT: change wpa_passphrase to something unique (at least
+# 8 chars). This file is created from this template on first boot;
+# you can also edit it over the web interface (Network -> AP).
+# ------------------------------------------------------------------
+wpa=2
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_passphrase=FangHacks-ChangeMe
+ignore_broadcast_ssid=0

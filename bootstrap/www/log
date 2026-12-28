@@ -1,0 +1,40 @@
+#!/bin/sh
+# =====================================================================
+# log - view the hacks / boot log
+# =====================================================================
+
+for _f in /tmp/www/cgi-bin/func.cgi ./func.cgi func.cgi /cgi-bin/func.cgi \
+          /media/mmcblk0p1/bootstrap/www/func.cgi
+do
+  if [ -e "$_f" ]; then
+    # shellcheck disable=SC1090
+    . "$_f"
+    break
+  fi
+done
+unset _f
+parse_query
+check_auth
+if [ "$AUTH_OK" -ne 1 ]; then
+  auth_denied_page
+  exit 0
+fi
+
+if [ "$F_raw" = 1 ]; then
+  echo "Content-type: text/plain; charset=utf-8"
+  echo "Cache-Control: no-store"
+  echo ""
+  cat /tmp/hacks.log 2>/dev/null
+  exit 0
+fi
+
+html_headers
+html_header "Log" log
+echo "<div class=\"head\"><h1>Log</h1><span><a class=\"ib\" href=\"/cgi-bin/log\" aria-label=\"Refresh\" title=\"Refresh\">$(icon redo)</a><a class=\"ib\" href=\"/cgi-bin/log?raw=1\" aria-label=\"Show as plain text\" title=\"Show as plain text\">$(icon file)</a></span></div>"
+if [ -s /tmp/hacks.log ]; then
+  echo "<pre class=\"log\" id=\"log\">$(esc "$(cat /tmp/hacks.log)")</pre>"
+  echo '<script>var l=document.getElementById("log");l.scrollTop=l.scrollHeight;</script>'
+else
+  echo '<p>The log is empty.</p>'
+fi
+html_footer

@@ -1,0 +1,422 @@
+#!/bin/sh
+# =====================================================================
+# 01-network - set up networking for WiFi Client / Access Point /
+#               Cloud mode. Covers the common use-cases with robust,
+#               resource-light logic.
+# =====================================================================
+# shellcheck disable=SC1091
+[ -f /etc/fang_hacks.cfg ] && . /etc/fang_hacks.cfg
+
+NETWORK_MODE="${NETWORK_MODE:-1}"
+DISABLE_CLOUD="${DISABLE_CLOUD:-1}"
+LOG=/tmp/hacks.log
+log() { echo "$(date) - 01-network: $*" >> "$LOG"; }
+
+# Serialize network changes (web UI switch/restart vs. boot keep-alive)
+# so they can never kill each other's wpa_supplicant/hostapd mid-flight.
+NET_LOCK=/tmp/network.lock
+net_lock()
+{
+  _tries=0
+  while ! mkdir "$NET_LOCK" 2>/dev/null; do
+    _pid="$(cat "$NET_LOCK/pid" 2>/dev/null)"
+    if [ -n "$_pid" ] && [ ! -d "/proc/$_pid" ]; then
+      rm -rf "$NET_LOCK"
+      continue
+    fi
+    _tries=$((_tries + 1))
+    if [ "$_tries" -ge 90 ]; then
+      rm -rf "$NET_LOCK"
+      continue
+    fi
+    sleep 1
+  done
+  echo $$ > "$NET_LOCK/pid"
+}
+
+net_unlock()
+{
+  rm -rf "$NET_LOCK"
+}
+
+# ------------------------------------------------------------------
+# resolve_data_home: find where the data partition (p2) actually lives.
+# The vendor firmware often mounts it itself ("Device or resource busy"
+# at our assumed path), so resolve the real mountpoint once.
+# ------------------------------------------------------------------
+resolve_data_home()
+{
+  local mp
+  for mp in /media/mmcblk0p2 /media/mmcblk1p2; do
+    if [ -d "$mp/data/etc/scripts" ]; then
+      HACKS_HOME="$mp/data"
+      return
+    fi
+  done
+  while read -r _fsp1 _fsp2 _fstp _fsrest; do
+    case "$_fsp1" in
+      /dev/mmcblk*p2)
+        if [ -d "$_fsp2/data/etc/scripts" ]; then HACKS_HOME="$_fsp2/data"; return; fi
+        ;;
+    esac
+  done < /proc/mounts
+  HACKS_HOME="/media/mmcblk0p2/data"
+}
+resolve_data_home
+# shellcheck disable=SC1091
+. "$HACKS_HOME/etc/profile" 2>/dev/null
+CFG_WPA="$HACKS_HOME/etc/wpa_supplicant.conf"
+CFG_AP="$HACKS_HOME/etc/hostapd.conf"
+CFG_DHCPD="$HACKS_HOME/etc/udhcpd.conf"
+
+# Seconds without WiFi (client mode) before the hotspot is started.
+# Set on the Network page, stored in <data>/etc/network.conf.
+[ -f "$HACKS_HOME/etc/network.conf" ] && . "$HACKS_HOME/etc/network.conf"
+case "${AP_FALLBACK_SEC:-}" in ''|*[!0-9]*) AP_FALLBACK_SEC=90 ;; esac
+[ "$AP_FALLBACK_SEC" -ge 30 ] || AP_FALLBACK_SEC=30
+REJOIN_SEC=300        # how often the hotspot looks for the saved WiFi
+WATCH_PID=/var/run/network-watch.pid
+
+# seconds since boot (the wall clock jumps when NTP sets it)
+now() { cut -d. -f1 /proc/uptime; }
+
+kill_network()
+{
+  killall wpa_supplicant 2>/dev/null
+  killall hostapd 2>/dev/null
+  killall udhcpc 2>/dev/null
+  killall udhcpd 2>/dev/null
+  sleep 1
+  # make sure they are really gone
+  pidof hostapd >/dev/null 2>&1 && killall -9 hostapd 2>/dev/null
+  pidof wpa_supplicant >/dev/null 2>&1 && killall -9 wpa_supplicant 2>/dev/null
+  # stale control sockets (e.g. /var/run/hostapd/wlan0) make the next
+  # hostapd fail with "ctrl_iface exists and seems to be in use"
+  rm -rf /var/run/hostapd /var/run/wpa_supplicant 2>/dev/null
+  rm -f /var/run/hostapd.pid /var/run/wpa_supplicant.pid \
+        /var/run/udhcpd.pid /var/run/udhcpc.pid 2>/dev/null
+}
+
+client_assoc_wait()
+{
+  # Wait for a WORKING client link.  The RTL871X driver is slow to
+  # scan+auth+assoc after leaving AP mode and its ESSID can flap, so the
+  # reliable success signal is a real DHCP lease (an IP that is not the
+  # old AP address).  udhcpc is started before this so the lease can
+  # actually appear.  If iwconfig is available, a stable associated ESSID
+  # is accepted as a fast-path hint, but we still require the IP below.
+  local end=$(( $(now) + AP_FALLBACK_SEC ))
+  while [ "$(now)" -lt "$end" ]; do
+    local ip=""
+    ip=$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
+    if [ -n "$ip" ] && [ "$ip" != "192.168.42.1" ]; then
+      echo "Got IP $ip"
+      return 0
+    fi
+    if command -v iwconfig >/dev/null 2>&1; then
+      local essid=""
+      essid=$(iwconfig wlan0 2>/dev/null | sed -n 's/.*ESSID:"\([^"]*\)".*/\1/p')
+      case "$essid" in
+        ""|off/any*) : ;;
+        *) echo "Associated to '$essid' (waiting for DHCP lease)" ;;
+      esac
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# ------------------------------------------------------------------
+# Client mode watcher.  wlan0 keeps its address when the router goes
+# away, so the link itself is checked:
+#  * no link for AP_FALLBACK_SEC seconds -> start the hotspot
+#  * on that hotspot, look for the saved WiFi every REJOIN_SEC seconds
+#    and join it again, unless somebody is using the hotspot
+# Ends by itself when the mode is changed.
+# ------------------------------------------------------------------
+client_linked()
+{
+  case "$(iwconfig wlan0 2>/dev/null)" in
+    *Mode:Master*|*Not-Associated*|*"unassociated"*) return 1 ;;
+  esac
+  ifconfig wlan0 2>/dev/null | grep -q "inet addr"
+}
+
+# The driver lists itself, broadcast and every connected station
+ap_in_use()
+{
+  [ "$(cat /proc/net/rtl*/wlan0/all_sta_info 2>/dev/null | grep -c "macaddr")" -gt 2 ]
+}
+
+saved_wifi_visible()
+{
+  ssid="$(sed -n 's/^[[:space:]]*ssid="\(.*\)"/\1/p' "$CFG_WPA" 2>/dev/null | head -n 1)"
+  [ -n "$ssid" ] && iwlist wlan0 scan 2>/dev/null | grep -qF "ESSID:\"$ssid\""
+}
+
+watch()
+{
+  echo $$ > "$WATCH_PID"
+  seen="$(now)"; tried="$seen"
+  while sleep 5; do
+    [ "$(sed -n 's/^NETWORK_MODE=//p' /etc/fang_hacks.cfg | head -n 1)" = 1 ] || break
+    if [ -d "$NET_LOCK" ]; then seen="$(now)"; continue; fi
+    if pidof hostapd >/dev/null 2>&1; then
+      seen="$(now)"
+      [ $((seen - tried)) -ge "$REJOIN_SEC" ] || continue
+      tried="$seen"
+      if ! ap_in_use && saved_wifi_visible; then
+        log "watch: saved WiFi is back - joining it"
+        sh "$0" restart >> "$LOG" 2>&1
+        seen="$(now)"; tried="$seen"
+      fi
+    elif client_linked; then
+      seen="$(now)"
+    elif [ $(($(now) - seen)) -ge "$AP_FALLBACK_SEC" ]; then
+      log "watch: no WiFi for ${AP_FALLBACK_SEC}s - starting the hotspot"
+      sh "$0" force_ap >> "$LOG" 2>&1
+      seen="$(now)"; tried="$seen"
+    fi
+  done
+  rm -f "$WATCH_PID"
+}
+
+# (re)start the watcher so that it uses the current settings
+start_watch()
+{
+  _wp="$(cat "$WATCH_PID" 2>/dev/null)"
+  # the watcher itself called us: keep it
+  [ -n "$_wp" ] && [ "$_wp" = "$PPID" ] && return 0
+  [ -n "$_wp" ] && kill "$_wp" 2>/dev/null
+  sh "$HACKS_HOME/etc/scripts/01-network" watch </dev/null >/dev/null 2>&1 &
+}
+
+# Bring wlan0 back into station (managed) mode after hostapd used it.
+# On the RTL871X driver setting the mode while the interface is DOWN is
+# silently ignored, which leaves the radio in AP mode and makes
+# wpa_supplicant fail to associate.  Bring it up first, then set the
+# mode, clear stale AP/IP state, and verify Mode:Managed before joining.
+wifi_station_reset()
+{
+  kill_network
+  ifconfig wlan0 down 2>/dev/null
+  sleep 1
+  ifconfig wlan0 up 2>/dev/null
+  if command -v iwconfig >/dev/null 2>&1; then
+    iwconfig wlan0 mode managed 2>/dev/null || true
+    iwconfig wlan0 essid off 2>/dev/null || true
+    iwconfig wlan0 ap off 2>/dev/null || true
+    iwconfig wlan0 key off 2>/dev/null || true
+  fi
+  ifconfig wlan0 0.0.0.0 2>/dev/null || true
+
+  if command -v iwconfig >/dev/null 2>&1; then
+    tries=0
+    while [ "$tries" -lt 5 ]; do
+      case "$(iwconfig wlan0 2>/dev/null)" in
+        *Mode:Managed*) break ;;
+      esac
+      ifconfig wlan0 down 2>/dev/null
+      sleep 1
+      iwconfig wlan0 mode managed 2>/dev/null || true
+      ifconfig wlan0 up 2>/dev/null
+      sleep 1
+      tries=$((tries + 1))
+    done
+  fi
+  # make sure it is still up
+  ifconfig wlan0 up 2>/dev/null || true
+}
+
+start_client()
+{
+  echo "WiFi Client mode"
+  if [ -f "$CFG_WPA" ]; then
+    # log what config we are actually using (diagnostics)
+    log "using $CFG_WPA ssid=...psk present?  $(grep -c 'ssid=' "$CFG_WPA" 2>/dev/null) ssid lines"
+  fi
+  [ -f "$CFG_WPA" ] || { echo "ERROR: $CFG_WPA not found"; return 1; }
+  # sanity: a template/placeholder config cannot connect
+  if grep -q 'ssid="XXXXXXXXX"' "$CFG_WPA" 2>/dev/null; then
+    echo "ERROR: $CFG_WPA still contains the template placeholder - save the WiFi client settings first!"
+    log "refusing to join - template placeholder in $CFG_WPA"
+    return 1
+  fi
+  start_watch
+  wifi_station_reset
+
+  rm -f /tmp/wpa_supplicant.log
+  if ! wpa_supplicant -Dwext -B -i wlan0 -c "$CFG_WPA" -P /var/run/wpa_supplicant.pid 2>/tmp/wpa_supplicant.log; then
+    wpa_supplicant -B -i wlan0 -c "$CFG_WPA" -P /var/run/wpa_supplicant.pid 2>>/tmp/wpa_supplicant.log || {
+      echo "ERROR: wpa_supplicant failed"; return 1; }
+  fi
+  sleep 1
+  if ! pidof wpa_supplicant >/dev/null 2>&1; then
+    # -Dwext may be unsupported/rejected: retry letting wpa pick a driver
+    wpa_supplicant -B -i wlan0 -c "$CFG_WPA" -P /var/run/wpa_supplicant.pid 2>>/tmp/wpa_supplicant.log || true
+    sleep 1
+  fi
+  if ! pidof wpa_supplicant >/dev/null 2>&1; then
+    echo "ERROR: wpa_supplicant exited: $(tail -n 3 /tmp/wpa_supplicant.log 2>/dev/null)"
+    return 1
+  fi
+  # Start DHCP early so a lease can appear as soon as the link is up.
+  udhcpc -i wlan0 -p /var/run/udhcpc.pid -b -x hostname:$(hostname) 2>/dev/null || true
+
+  # Wait for association + a real DHCP lease.
+  if ! client_assoc_wait; then
+    ip="$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')"
+    log "client join failed - falling back to AP hotspot (ip='$ip' $(iwconfig wlan0 2>/dev/null | head -n1))"
+    echo "ERROR: could not get an IP on the network (wrong passphrase / out of range / no DHCP)"
+    start_ap
+    return 1
+  fi
+
+  ip=$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
+  echo "Ok (ip $ip)"
+  return 0
+}
+
+start_ap()
+{
+  echo "Access Point mode"
+  [ -f "$CFG_AP" ] || { echo "ERROR: $CFG_AP not found"; return 1; }
+  [ -f "$CFG_DHCPD" ] || { echo "ERROR: $CFG_DHCPD not found"; return 1; }
+  ap_addr=$(sed -n 's/^opt[[:space:]]*router[[:space:]]*//p' "$CFG_DHCPD" | head -n1)
+  case "$ap_addr" in
+    *.*.*.*) : ;;
+    *) echo "ERROR: no valid router address in $CFG_DHCPD"; return 1 ;;
+  esac
+
+  # idempotent: if the hotspot is already up with this address, do not
+  # restart it (a reboot/double-start would briefly drop clients).
+  cur="$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')"
+  if [ "$cur" = "$ap_addr" ] && pidof hostapd >/dev/null 2>&1; then
+    echo "AP already running ($ap_addr)"
+    return 0
+  fi
+
+  kill_network
+  ifconfig wlan0 "$ap_addr" netmask 255.255.255.0 up 2>/dev/null
+  if hostapd -B -P /var/run/hostapd.pid "$CFG_AP" 2>&1; then
+    sleep 1
+    if ! pidof hostapd >/dev/null 2>&1; then
+      echo "ERROR: hostapd exited immediately"
+      return 1
+    fi
+  else
+    echo "ERROR: hostapd failed"
+    return 1
+  fi
+  udhcpd "$CFG_DHCPD" 2>/dev/null || udhcpd -f "$CFG_DHCPD" >>/tmp/hacks.log 2>&1 &
+  echo "Ok (ap: $ap_addr)"
+}
+
+start()
+{
+  # Skip only when the desired mode ALREADY matches what is running.
+  # An IP alone is not enough: wlan0 also has one in access point mode.
+  if [ -e /tmp/www/.autorun_active ]; then
+    case "$NETWORK_MODE" in
+      2)
+        # AP requested: skip only if hostapd is up with our AP address
+        ap_addr=$(sed -n 's/^opt[[:space:]]*router[[:space:]]*//p' "$CFG_DHCPD" | head -n1)
+        cur="$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')"
+        if [ "$cur" = "$ap_addr" ] && pidof hostapd >/dev/null 2>&1; then
+          echo "AP already running ($cur) - nothing to do"
+          return 0
+        fi
+        ;;
+      1)
+        # Client requested: skip only if wpa_supplicant is actually up
+        cur="$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')"
+        if pidof wpa_supplicant >/dev/null 2>&1 && [ -n "$cur" ]; then
+          echo "Client already connected ($cur) - nothing to do"
+          return 0
+        fi
+        ;;
+    esac
+  fi
+
+  case "$NETWORK_MODE" in
+    0)
+      echo "Cloud mode: network handled by vendor apps (DISABLE_CLOUD=$DISABLE_CLOUD)."
+      [ "$DISABLE_CLOUD" -eq 1 ] && { echo "WARNING: cloud disabled - NO NETWORK configured!"; return 1; }
+      return 0
+      ;;
+    1) start_client ;;
+    2) start_ap ;;
+    *) echo "Unknown NETWORK_MODE=$NETWORK_MODE"; return 1 ;;
+  esac
+}
+
+# emergency recovery: always bring up the AP hotspot regardless of the
+# configured mode (used by snx_autorun when the camera is unreachable)
+force_ap()
+{
+  echo "Forcing Access Point mode (recovery)"
+  NETWORK_MODE=2
+  start_ap
+}
+
+status()
+{
+  [ "$NETWORK_MODE" = 0 ] && { echo "Cloud-mode"; return 0; }
+  ip=$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
+  if [ -n "$ip" ]; then
+    echo "online ($ip)"
+  else
+    echo "offline"; return 1
+  fi
+}
+
+# apply changed settings: start() alone would keep a working connection
+restart()
+{
+  kill_network
+  start
+}
+
+connect()
+{
+  # temporary connect to an arbitrary ssid/passphrase (command line only)
+  ssid=$2; key=$3
+  if [ -z "$ssid" ] || [ -z "$key" ]; then
+    echo "usage: $0 connect <ssid> <key>"
+    return 1
+  fi
+  kill_network
+  cat > /tmp/wpa_tmp.conf <<EOF
+ctrl_interface=/var/run/wpa_supplicant
+update_config=1
+EOF
+  wpa_supplicant -B -i wlan0 -c /tmp/wpa_tmp.conf -P /var/run/wpa_supplicant.pid >/dev/null 2>&1
+  sleep 1
+  id=$(wpa_cli -iwlan0 add_network 2>/dev/null)
+  [ -z "$id" ] && { echo "could not add wpa network"; return 1; }
+  wpa_cli -iwlan0 set_network "$id" ssid "$ssid" >/dev/null
+  wpa_cli -iwlan0 set_network "$id" psk "$key" >/dev/null
+  wpa_cli -iwlan0 enable_network "$id" >/dev/null
+  udhcpc -i wlan0 -p /var/run/udhcpc.pid -b -x hostname:$(hostname) 2>/dev/null
+  echo "Ok."
+}
+
+case "$1" in
+  start|restart|force_ap|connect)
+    net_lock
+    "$1" "$@"
+    _rc=$?
+    net_unlock
+    exit "$_rc"
+    ;;
+  status|kill_network|watch)
+    "$1" "$@"
+    ;;
+  *)
+    net_lock
+    start
+    _rc=$?
+    net_unlock
+    exit "$_rc"
+    ;;
+esac

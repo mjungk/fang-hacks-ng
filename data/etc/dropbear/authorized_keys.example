@@ -1,0 +1,10 @@
+# ------------------------------------------------------------------
+# SSH key login for the camera (fully local, no password needed).
+#
+# Copy your public key into THIS file (rename it to "authorized_keys"
+# without the .example suffix). On every boot the hacks copy it to
+# /root/.ssh/authorized_keys so dropbear accepts your key.
+# ------------------------------------------------------------------
+# Use an ECDSA key (ssh-keygen -t ecdsa); Ed25519 is not supported.
+# ------------------------------------------------------------------
+# ecdsa-sha2-nistp256 AAAA... your-user@your-machine

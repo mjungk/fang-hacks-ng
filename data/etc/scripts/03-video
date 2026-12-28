@@ -1,0 +1,60 @@
+#!/bin/sh
+# =====================================================================
+# 03-video - apply video orientation (image flip/mirror) at boot.
+#
+# The camera sensor/ISP supports four orientations; the mode is stored in
+# /proc/isp/mirror-flip/mode:
+#   0 = normal
+#   1 = flipped vertically   (mount upside down -> not enough: see 3)
+#   2 = mirrored horizontally
+#   3 = rotated 180°         (flip + mirror) <- use this for a camera
+#                              physically mounted upside down
+#
+# Config file <data>/etc/video.conf (survives boot / rescue config):
+#   FLIP_MODE=0|1|2|3
+#   RTSP_RES / RTSP_FPS / RTSP_BITRATE   (used by 20-rtsp-server)
+# =====================================================================
+# shellcheck disable=SC1091
+[ -f /etc/fang_hacks.cfg ] && . /etc/fang_hacks.cfg
+
+find_data_home()
+{
+  if [ -n "${HACKS_HOME:-}" ] && [ -d "$HACKS_HOME/etc/scripts" ]; then
+    echo "$HACKS_HOME"; return 0
+  fi
+  for _m in /media/mmcblk0p2 /media/mmcblk1p2; do
+    [ -d "$_m/data/etc/scripts" ] && { echo "$_m/data"; return 0; }
+  done
+  _mp=$(awk '$2 ~ /^\/media\/mmcblk[01]p2$/ { print $2 "/data"; exit }' /proc/mounts 2>/dev/null)
+  [ -n "$_mp" ] && [ -d "$_mp/etc/scripts" ] && { echo "$_mp"; return 0; }
+  echo ""
+}
+
+DATA_HOME="$(find_data_home)"
+VCONF="$DATA_HOME/etc/video.conf"
+
+[ -e /proc/isp/mirror-flip/mode ] || { echo "ISP mirror-flip not available"; exit 0; }
+
+FLIP_MODE="${FLIP_MODE:-0}"
+if [ -f "$VCONF" ]; then
+  # shellcheck disable=SC1090
+  . "$VCONF"
+fi
+
+case "$FLIP_MODE" in
+  0|1|2|3) ;;
+  *) FLIP_MODE=0 ;;
+esac
+
+cur="$(cat /proc/isp/mirror-flip/mode 2>/dev/null)"
+case "$cur" in
+  *0x"$FLIP_MODE"*|*"$FLIP_MODE"*) : ;;
+  *) echo "$FLIP_MODE" > /proc/isp/mirror-flip/mode 2>/dev/null \
+       && echo "image orientation set to mode $FLIP_MODE" ;;
+esac
+
+case "$1" in
+  start)   : ;;
+  restart) : ;;   # idempotent; re-applied on every start anyway
+esac
+exit 0

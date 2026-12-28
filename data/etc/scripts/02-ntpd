@@ -1,0 +1,120 @@
+#!/bin/sh
+# =====================================================================
+# 02-ntpd - timezone + NTP clock sync.
+#
+# Sets the local timezone (/etc/TZ) from <data>/etc/time.conf and keeps
+# the system clock sane with NTP (default server: time.google.com).
+#
+# Config file <data>/etc/time.conf (survives boot; the rescue config
+# overwrites /etc/fang_hacks.cfg, which is why this data
+# must NOT live there):
+#   TIMEZONE_NAME="Europe/Berlin"          # display name (web UI)
+#   TIMEZONE_POSIX="CET-1CEST,M3.5.0,M10.5.0/3"   # /etc/TZ content
+#   NTP_ENABLED=1
+#   NTP_SERVER="time.google.com"
+# =====================================================================
+# shellcheck disable=SC1091
+[ -f /etc/fang_hacks.cfg ] && . /etc/fang_hacks.cfg
+
+# Locate the data partition (mmcblk0 vs mmcblk1, and any mountpoint).
+find_data_home()
+{
+  if [ -n "${HACKS_HOME:-}" ] && [ -d "$HACKS_HOME/etc/scripts" ]; then
+    echo "$HACKS_HOME"; return 0
+  fi
+  for _m in /media/mmcblk0p2 /media/mmcblk1p2; do
+    [ -d "$_m/data/etc/scripts" ] && { echo "$_m/data"; return 0; }
+  done
+  _mp=$(awk '$2 ~ /^\/media\/mmcblk[01]p2$/ { print $2 "/data"; exit }' /proc/mounts 2>/dev/null)
+  [ -n "$_mp" ] && [ -d "$_mp/etc/scripts" ] && { echo "$_mp"; return 0; }
+  echo ""
+}
+
+DATA_HOME="$(find_data_home)"
+TCONF="$DATA_HOME/etc/time.conf"
+
+# Small /etc/TZ is cheap and atomic enough; read it back for sanity.
+apply_tz()
+{
+  [ -f "$TCONF" ] || return 0
+  # shellcheck disable=SC1090
+  . "$TCONF"
+  TIMEZONE_POSIX="${TIMEZONE_POSIX:-}"
+  [ -n "$TIMEZONE_POSIX" ] || return 0
+  if [ "$(cat /etc/TZ 2>/dev/null)" != "$TIMEZONE_POSIX" ]; then
+    echo "$TIMEZONE_POSIX" > /etc/TZ 2>/dev/null && echo "TZ set: $TIMEZONE_POSIX"
+  fi
+}
+
+start()
+{
+  apply_tz
+  NTP_SERVER="${NTP_SERVER:-time.google.com}"
+
+  if pidof ntpd >/dev/null 2>&1; then echo "ntpd already running"; return 0; fi
+
+  # ntpd(1) requires a resolvable server; the first attempt can happen
+  # before DNS/WiFi is ready, so keep retrying until the clock is synced
+  # at least once, then hand the job to a long-running ntpd.
+  SYNC_PID=/var/run/ntpd-sync.pid
+  if [ -f "$SYNC_PID" ] && kill -0 "$(cat "$SYNC_PID")" 2>/dev/null; then
+    echo "ntpd sync loop already running (pid $(cat $SYNC_PID))"
+    return 0
+  fi
+  echo "Starting ntpd (server $NTP_SERVER)"
+  (
+    sync_done=0
+    tries=0
+    while :; do
+      ntpd -n -q -p "$NTP_SERVER" >/dev/null 2>&1
+      rc=$?
+      if [ $rc -eq 0 ]; then
+        sync_done=1
+        echo "NTP sync ok: $(date +'%Y-%m-%d %H:%M:%S %Z')" >> /tmp/hacks.log
+        break
+      fi
+      tries=$((tries + 1))
+      [ $tries -ge 20 ] && break          # ~10 min of retries
+      sleep 30
+    done
+    # keep a long-running ntpd so drift stays corrected
+    if [ "$sync_done" -eq 1 ]; then
+      ntpd -n -p "$NTP_SERVER" >/dev/null 2>&1 &
+    fi
+    rm -f "$SYNC_PID"
+  ) &
+  echo $! > "$SYNC_PID"
+}
+
+stop()
+{
+  [ -f /var/run/ntpd-sync.pid ] && kill "$(cat /var/run/ntpd-sync.pid)" 2>/dev/null && rm -f /var/run/ntpd-sync.pid
+  killall ntpd 2>/dev/null
+}
+
+status()
+{
+  if [ -f /var/run/ntpd-sync.pid ] && kill -0 "$(cat /var/run/ntpd-sync.pid)" 2>/dev/null; then
+    echo "waiting for the time server"; return 0
+  fi
+  if pidof ntpd >/dev/null 2>&1; then echo "running"; return 0; fi
+  echo "stopped"
+  return 1
+}
+
+# run at boot (no argument): only when autostart is on
+boot()
+{
+  apply_tz
+  NTP_ENABLED="${NTP_ENABLED:-${ENABLE_NTP:-0}}"
+  [ "$NTP_ENABLED" = 1 ] || { echo "NTP: autostart is off"; return 0; }
+  start
+}
+
+case "$1" in
+  start)   start ;;
+  stop)    stop ;;
+  restart) stop; sleep 1; start ;;
+  status)  status ;;
+  *)       boot ;;
+esac

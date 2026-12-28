@@ -1,0 +1,154 @@
+#!/bin/sh
+# =====================================================================
+# action - maintenance commands: apply, update, expandfs, reboot (POST only)
+# =====================================================================
+
+# load the shared library.  Boa runs CGIs with the cgi-bin dir as its
+# working directory, so the relative form works; also try absolute
+# candidates in case the web server behaves differently.
+for _f in /tmp/www/cgi-bin/func.cgi ./func.cgi func.cgi /cgi-bin/func.cgi \
+          /media/mmcblk0p1/bootstrap/www/func.cgi
+do
+  if [ -e "$_f" ]; then
+    # shellcheck disable=SC1090
+    . "$_f"
+    break
+  fi
+done
+unset _f
+parse_query
+check_auth
+if [ "$AUTH_OK" -ne 1 ]; then
+  auth_denied_page
+  exit 0
+fi
+html_headers
+
+# ---------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------
+update_file()
+{
+  # $1 target  $2 source  $3 mode
+  if [ ! -e "$2" ]; then echo "Source not found: $2"; return 1; fi
+  if cmp -s "$1" "$2"; then
+    echo "$1: up-to-date"
+  else
+    echo "$1: updating"
+    install -m "$3" "$2" "$1" && echo "  -> updated" || echo "  -> FAILED"
+  fi
+}
+
+do_update()
+{
+  update_file "/etc/hotplug/sdcard"            "/media/mmcblk0p1/bootstrap/sdcard"            755
+  update_file "/etc/fang_hacks.sh"             "/media/mmcblk0p1/bootstrap/fang_hacks.sh"     755
+  update_file "/etc/fang_hacks.cfg"            "/media/mmcblk0p1/bootstrap/fang_hacks.cfg"    644
+  update_file "/etc/init.d/rc.local"           "/media/mmcblk0p1/bootstrap/rc.local"          755
+  update_file "/etc/init.d/rcS"                "/media/mmcblk0p1/bootstrap/rcS"              755
+  echo "Note: web-if files live on the SD-card and are picked up automatically."
+}
+
+apply_file()
+{
+  if [ -e "$1" ]; then
+    install -m "$3" "$1" "$2" && echo "OK $2" || echo "FAILED $2"
+  else
+    echo "Source not found: $1"
+  fi
+}
+
+do_apply()
+{
+  apply_file "/media/mmcblk0p1/bootstrap/sdcard"      "/etc/hotplug/sdcard"    755
+  apply_file "/media/mmcblk0p1/bootstrap/rc.local"    "/etc/init.d/rc.local"   755
+  apply_file "/media/mmcblk0p1/bootstrap/rcS"         "/etc/init.d/rcS"        755
+  apply_file "/media/mmcblk0p1/bootstrap/fang_hacks.sh" "/etc/fang_hacks.sh"   755
+  apply_file "/media/mmcblk0p1/bootstrap/fang_hacks.cfg" "/etc/fang_hacks.cfg" 644
+  echo "---"
+  echo "Running fang_hacks.sh..."
+  /etc/fang_hacks.sh 2>&1
+  echo "---"
+  echo "Apply finished."
+}
+
+do_expandfs()
+{
+  if ! type fdisk >/dev/null 2>&1 || ! type awk >/dev/null 2>&1; then
+    echo "Required tools (fdisk/awk) not found"; return 1
+  fi
+  # Find the SD-card device that carries the data partition.
+  # The camera may mount the card as mmcblk0 OR mmcblk1.
+  KDEV=""
+  for d in /dev/mmcblk0 /dev/mmcblk1; do
+    [ -e "${d}p2" ] && KDEV="$d" && break
+  done
+  [ -n "$KDEV" ] || { echo "Could not find an SD-card (mmcblk0/mmcblk1) with a data partition"; return 1; }
+  P2NAME="$(basename "${KDEV}p2")"
+  p2_start=$(fdisk -l "$KDEV" 2>/dev/null | grep "$P2NAME" | awk '{print $2}')
+  if [ -z "$p2_start" ]; then echo "Could not locate partition 2 start sector"; return 1; fi
+  echo "Partition 2 of $KDEV starts at sector $p2_start"
+  # delete + re-create p2 (same start = safe), then arm the resize
+  # that will run on the next boot (snx_autorun.sh grows the filesystem).
+  fdisk "$KDEV" >/dev/null 2>&1 <<__EOF__
+d
+2
+n
+p
+2
+$p2_start
+
+p
+w
+__EOF__
+  sync
+  if touch /etc/.resize_runonce 2>/dev/null; then
+    echo "Partition table updated on $KDEV. Reboot to grow the filesystem."
+  else
+    echo "WARNING: partition table updated but the resize marker could not be written - reboot anyway and check the log."
+  fi
+}
+
+# ---------------------------------------------------------------
+# dispatch
+# ---------------------------------------------------------------
+TITLE=""
+if [ "$REQUEST_METHOD" = POST ]; then
+  case "$F_cmd" in
+    apply)    TITLE="Install FangHacks"; OUTPUT="$(run_script do_apply)" ;;
+    update)   TITLE="Update system files"; OUTPUT="$(do_update 2>&1)" ;;
+    expandfs) TITLE="Use the whole SD card"; OUTPUT="$(do_expandfs 2>&1)" ;;
+    reboot)   TITLE="Restarting"; ( sleep 2; /sbin/reboot ) >/dev/null 2>&1 </dev/null & ;;
+  esac
+fi
+
+html_header "${TITLE:-Maintenance}" settings
+if [ -z "$TITLE" ]; then
+  toast err "Unknown command."
+elif [ "$F_cmd" = reboot ]; then
+  cat <<'EOF'
+<h1>Restarting the camera</h1>
+<p id="wait" role="status">This takes about a minute. The Status page opens when the camera is back.</p>
+<script>
+(function(){
+  var start=Date.now();
+  function again(){
+    if(Date.now()-start>180000) document.getElementById('wait').textContent='The camera does not answer. Check that this device is still connected to the same network, or look up the new camera address in your router.';
+    setTimeout(probe,4000);
+  }
+  function probe(){
+    var c=new AbortController(), t=setTimeout(function(){ c.abort(); },4000);
+    fetch('/cgi-bin/status?part=tiles',{signal:c.signal,cache:'no-store'}).then(function(r){
+      clearTimeout(t);
+      if(r.ok) location.href='/cgi-bin/status'; else again();
+    }).catch(function(){ clearTimeout(t); again(); });
+  }
+  setTimeout(probe,20000);
+})();
+</script>
+EOF
+else
+  echo "<div class=\"head\"><h1>$TITLE</h1><a class=\"ib\" href=\"/cgi-bin/settings#maintenance\" aria-label=\"Close\" title=\"Close\">$(icon x)</a></div>"
+  echo "<pre class=\"log\">$(esc "$OUTPUT")</pre>"
+fi
+html_footer

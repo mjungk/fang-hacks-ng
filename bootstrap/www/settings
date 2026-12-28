@@ -1,0 +1,440 @@
+#!/bin/sh
+# =====================================================================
+# settings - all device settings, one expandable section per topic:
+#   General, Video, OSD, Date & time, Security, Maintenance.
+# Every section is its own form that posts back to this page.
+# Service autostart lives on the Services page, WiFi on the Network page.
+# =====================================================================
+
+for _f in /tmp/www/cgi-bin/func.cgi ./func.cgi func.cgi /cgi-bin/func.cgi \
+          /media/mmcblk0p1/bootstrap/www/func.cgi
+do
+  if [ -e "$_f" ]; then
+    # shellcheck disable=SC1090
+    . "$_f"
+    break
+  fi
+done
+unset _f
+parse_query
+check_auth
+if [ "$AUTH_OK" -ne 1 ]; then
+  auth_denied_page
+  exit 0
+fi
+
+CFG=/etc/fang_hacks.cfg
+DATA="$(resolve_data_home)"
+
+FPS_MAX=25         # hardware limit of the sensor / ISP
+BITRATE_MIN=256
+BITRATE_MAX=8192   # above this the encoder drops frames at 1080p
+
+ZONES=""
+for _p in /tmp/www/cgi-bin/zones.inc /media/mmcblk0p1/bootstrap/www/zones.inc \
+          /media/mmcblk1p1/bootstrap/www/zones.inc; do
+  [ -f "$_p" ] && ZONES="$_p" && break
+done
+
+load_settings()
+{
+  # shellcheck disable=SC1090
+  [ -f "$CFG" ] && . "$CFG"
+  # These files are on the data partition: the rescue config overwrites
+  # /etc/fang_hacks.cfg.
+  if [ -n "$DATA" ]; then
+    [ -f "$DATA/etc/time.conf" ]  && . "$DATA/etc/time.conf"
+    [ -f "$DATA/etc/video.conf" ] && . "$DATA/etc/video.conf"
+    [ -f "$DATA/etc/osd.conf" ]   && . "$DATA/etc/osd.conf"
+  fi
+  HACKS_ENABLED="${HACKS_ENABLED:-1}"
+  DISABLE_CLOUD="${DISABLE_CLOUD:-0}"
+  RTSP_RES="${RTSP_RES:-1920x1080}"
+  RTSP_FPS="${RTSP_FPS:-$FPS_MAX}"
+  RTSP_BITRATE="${RTSP_BITRATE:-4096}"
+  FLIP_MODE="${FLIP_MODE:-0}"
+  OSD_ENABLED="${OSD_ENABLED:-0}"
+  OSD_FORMAT="${OSD_FORMAT:-%d/%m/%Y %H:%M:%S}"
+  OSD_COLOR="${OSD_COLOR:-FFFFFF}"
+  OSD_SIZE="${OSD_SIZE:-3}"
+  OSD_X="${OSD_X:-8}"
+  OSD_Y="${OSD_Y:-8}"
+  TIMEZONE_NAME="${TIMEZONE_NAME:-}"
+  TIMEZONE_POSIX="${TIMEZONE_POSIX:-$(cat /etc/TZ 2>/dev/null)}"
+  NTP_ENABLED="${NTP_ENABLED:-${ENABLE_NTP:-0}}"
+  NTP_SERVER="${NTP_SERVER:-time.google.com}"
+  HOST="$(cat /etc/hostname 2>/dev/null)"
+  RTSP_USER=""; RTSP_PASS=""
+  if [ -n "$DATA" ] && [ -s "$DATA/etc/rtsp.auth" ]; then
+    IFS=: read -r RTSP_USER RTSP_PASS < "$DATA/etc/rtsp.auth"
+  fi
+}
+
+# ---------------------------------------------------------------------
+# saving - each save_* sets MSG, and returns 1 on error
+# ---------------------------------------------------------------------
+in_range()
+{
+  # in_range <value> <min> <max>
+  case "$1" in ''|*[!0-9]*|??????*) return 1 ;; esac
+  [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+}
+
+need_data()
+{
+  [ -n "$DATA" ] && return 0
+  MSG="The data partition was not found. Is the SD card inserted?"
+  return 1
+}
+
+restart_if_running()
+{
+  sh "$DATA/etc/scripts/$1" status >/dev/null 2>&1 || return 0
+  sh "$DATA/etc/scripts/$1" restart >> /tmp/hacks.log 2>&1 < /dev/null
+}
+
+save_general()
+{
+  case "$F_hostname" in
+    ''|-*|*-|*[!A-Za-z0-9-]*) MSG="The camera name may only contain letters, digits and hyphens."; return 1 ;;
+  esac
+  [ ${#F_hostname} -le 32 ] || { MSG="The camera name is too long (32 characters at most)."; return 1; }
+  _h=0; [ "$F_hacks" = 1 ] && _h=1
+  _c=0; [ "$F_nocloud" = 1 ] && _c=1
+  set_conf "$CFG" HACKS_ENABLED "$_h" DISABLE_CLOUD "$_c" || { MSG="Could not write $CFG."; return 1; }
+  if [ "$F_hostname" != "$HOST" ]; then
+    echo "$F_hostname" > /etc/hostname
+    hostname "$F_hostname" 2>/dev/null
+  fi
+  MSG="General settings saved."
+  [ "$_h$_c" = "$HACKS_ENABLED$DISABLE_CLOUD" ] || MSG="$MSG Restart the camera to apply them."
+}
+
+save_video()
+{
+  need_data || return 1
+  case "$F_res" in
+    1920x1080|1280x720|640x480|480x360|"$RTSP_RES") ;;
+    *) MSG="Unknown resolution."; return 1 ;;
+  esac
+  in_range "$F_fps" 1 "$FPS_MAX" || { MSG="The frame rate must be between 1 and $FPS_MAX fps."; return 1; }
+  in_range "$F_bitrate" "$BITRATE_MIN" "$BITRATE_MAX" || { MSG="The bitrate must be between $BITRATE_MIN and $BITRATE_MAX kbps."; return 1; }
+  case "$F_flip" in 0|1|2|3) ;; *) MSG="Unknown orientation."; return 1 ;; esac
+  set_conf "$DATA/etc/video.conf" RTSP_RES "$F_res" RTSP_FPS "$F_fps" \
+    RTSP_BITRATE "$F_bitrate" FLIP_MODE "$F_flip" || { MSG="Could not write to the SD card."; return 1; }
+  [ -e /proc/isp/mirror-flip/mode ] && echo "$F_flip" > /proc/isp/mirror-flip/mode 2>/dev/null
+  if [ "$F_res $F_fps $F_bitrate" != "$RTSP_RES $RTSP_FPS $RTSP_BITRATE" ]; then
+    restart_if_running 20-rtsp-server
+    restart_if_running 22-osd
+  fi
+  MSG="Video settings applied."
+}
+
+save_osd()
+{
+  need_data || return 1
+  _en=0; [ "$F_osd" = 1 ] && _en=1
+  if [ "$_en" = 0 ]; then
+    set_conf "$DATA/etc/osd.conf" OSD_ENABLED 0
+  else
+    _fmt="$F_osd_format"
+    [ "$_fmt" = custom ] && _fmt="$F_osd_custom"
+    case "$_fmt" in
+      ''|*[!A-Za-z0-9%:/.,\ -]*) MSG="The text may only contain date codes, digits, spaces and : - / . ,"; return 1 ;;
+    esac
+    [ ${#_fmt} -le 32 ] || { MSG="The text format is too long (32 characters at most)."; return 1; }
+    _col="${F_osd_color#\#}"
+    case "$_col" in ??????) ;; *) _col=x ;; esac
+    case "$_col" in *[!0-9A-Fa-f]*) MSG="Invalid text color."; return 1 ;; esac
+    in_range "$F_osd_size" 1 4 || { MSG="Invalid text size."; return 1; }
+    in_range "$F_osd_x" 0 1904 && in_range "$F_osd_y" 0 1064 || { MSG="The position is outside the picture."; return 1; }
+    set_conf "$DATA/etc/osd.conf" OSD_ENABLED 1 OSD_FORMAT "$_fmt" OSD_COLOR "$_col" \
+      OSD_SIZE "$F_osd_size" OSD_X "$F_osd_x" OSD_Y "$F_osd_y"
+  fi || { MSG="Could not write to the SD card."; return 1; }
+  sh "$DATA/etc/scripts/22-osd" restart >> /tmp/hacks.log 2>&1 < /dev/null \
+    || { MSG="Saved, but the display could not be started. See the Log page."; return 1; }
+  MSG="On-screen display settings applied."
+}
+
+save_time()
+{
+  need_data || return 1
+  case "$F_ntp_server" in
+    ''|-*|*[!A-Za-z0-9.:-]*) MSG="Please enter a valid time server name."; return 1 ;;
+  esac
+  _name="$TIMEZONE_NAME"; _posix="$TIMEZONE_POSIX"
+  if [ "$F_tz" != keep ]; then
+    _name="$F_tz"
+    _posix="$(awk -F'|' -v n="$F_tz" '$1 == n { print $2; exit }' "$ZONES")"
+    [ -n "$_posix" ] || { MSG="Unknown time zone."; return 1; }
+  fi
+  set_conf "$DATA/etc/time.conf" TIMEZONE_NAME "$_name" TIMEZONE_POSIX "$_posix" \
+    NTP_SERVER "$F_ntp_server" || { MSG="Could not write to the SD card."; return 1; }
+  echo "$_posix" > /etc/TZ
+  MSG="Date and time settings saved."
+  # sent by the "Set from this device" button
+  if [ -n "$F_set_now" ]; then
+    case "$F_set_now" in
+      *[!0-9]*|????????????*) MSG="The time of this device could not be read."; return 1 ;;
+    esac
+    [ "$F_set_now" -gt 1500000000 ] && date -s "@$F_set_now" >/dev/null 2>&1 \
+      || { MSG="The clock could not be set."; return 1; }
+    MSG="Camera clock set to $(date +'%Y-%m-%d %H:%M:%S')."
+  fi
+  [ "$F_ntp_server" = "$NTP_SERVER" ] || restart_if_running 02-ntpd
+  # the overlay keeps the time zone it was started with
+  [ "$_posix" = "$TIMEZONE_POSIX" ] || restart_if_running 22-osd
+}
+
+save_web()
+{
+  if [ "$F_web_on" != 1 ]; then
+    set_conf "$CFG" WEB_PASSWORD "" || { MSG="Could not write $CFG."; return 1; }
+    MSG="The web interface is no longer password protected."
+    return 0
+  fi
+  if is_stars "$F_web_pass" && [ -n "$WEB_PASSWORD" ]; then MSG="Web password unchanged."; return 0; fi
+  if [ -z "$F_web_pass" ] || is_stars "$F_web_pass"; then MSG="Please enter a password for the web interface."; return 1; fi
+  if [ "$(sanitize_cfg_value "$F_web_pass")" != "$F_web_pass" ]; then
+    MSG='The password must not contain any of these characters: $ ` " \ ; & | < > ( ) [ ]'
+    return 1
+  fi
+  set_conf "$CFG" WEB_PASSWORD "$F_web_pass" || { MSG="Could not write $CFG."; return 1; }
+  # keep this browser logged in
+  AUTH_SET_COOKIE="$(hash_str "$F_web_pass")"
+  MSG="The web interface is now password protected."
+}
+
+# only the patched server has a password option
+rtsp_auth_supported() { grep -q "RTSP auth file" "$DATA/usr/bin/snx_rtsp_server" 2>/dev/null; }
+
+save_rtsp()
+{
+  need_data || return 1
+  if [ "$F_rtsp_on" = 1 ] && ! rtsp_auth_supported; then
+    MSG="The installed RTSP server does not support a password."; return 1
+  fi
+  if [ "$F_rtsp_on" != 1 ]; then
+    rm -f "$DATA/etc/rtsp.auth"
+    MSG="The video stream is no longer password protected."
+  else
+    _pass="$F_rtsp_pass"
+    if is_stars "$_pass"; then _pass="$RTSP_PASS"; fi
+    case "$F_rtsp_user" in
+      ''|*:*) MSG="Please enter a user name without a colon."; return 1 ;;
+    esac
+    [ -n "$_pass" ] || { MSG="Please enter a password for the video stream."; return 1; }
+    case "$F_rtsp_user$_pass" in
+      *"$(printf '\r')"*|*"
+"*) MSG="Line breaks are not allowed."; return 1 ;;
+    esac
+    ( umask 077; printf '%s:%s\n' "$F_rtsp_user" "$_pass" > "$DATA/etc/rtsp.auth.tmp" ) \
+      && mv "$DATA/etc/rtsp.auth.tmp" "$DATA/etc/rtsp.auth" \
+      || { MSG="Could not write to the SD card."; return 1; }
+    MSG="The video stream is protected. Players now need this user name and password."
+  fi
+  sync
+  restart_if_running 20-rtsp-server
+  restart_if_running 22-osd
+}
+
+load_settings
+MSG=""; MSG_CLS=ok; SAVED=""
+if [ "$REQUEST_METHOD" = POST ]; then
+  case "$F_form" in
+    general|video|osd|time|web|rtsp)
+      "save_$F_form" || MSG_CLS=err
+      SAVED="$F_form"
+      # shows the stored values again, also after an error
+      load_settings
+      ;;
+  esac
+fi
+
+# ---------------------------------------------------------------------
+# page
+# ---------------------------------------------------------------------
+html_headers
+html_header "Settings" settings
+[ -n "$MSG" ] && toast "$MSG_CLS" "$MSG"
+rescue_notice "The camera name is kept, but the other General settings and the web password are reset at the next restart."
+
+# section <id> <icon> <title> <description> <value> - reopened after saving
+section()
+{
+  _o=""
+  case "$1:$SAVED" in security:web|security:rtsp) _o=saved ;; *) [ "$1" = "$SAVED" ] && _o=saved ;; esac
+  sec_open "$1" "$2" "$3" "$4" "$5" "$_o"
+}
+form_open()  { echo "<form method=\"post\" action=\"/cgi-bin/settings\"><input type=\"hidden\" name=\"form\" value=\"$1\"/>"; }
+form_close() { echo '<button class="btn btn-p" type="submit">Save</button></form>'; }
+
+# --- General ---------------------------------------------------------
+H_HOST="$(esc "$HOST")"
+section general home "General" "Name and startup behavior" "$H_HOST"
+form_open general
+cat <<EOF
+<div class="field"><label for="hostname">Camera name</label>
+  <input type="text" id="hostname" name="hostname" value="$H_HOST" maxlength="32" pattern="[A-Za-z0-9\-]+" autocapitalize="none" spellcheck="false" required/>
+  <small>How the camera shows up in your router. Letters, digits and hyphens.</small></div>
+EOF
+toggle hacks "$HACKS_ENABLED" "Run FangHacks at startup" "Starts the stream, SSH and the other services. When off, only this web interface is available."
+toggle nocloud "$DISABLE_CLOUD" "Block manufacturer cloud apps" "Keeps the camera fully local: no vendor account and no cloud recordings. Recommended."
+form_close; sec_close
+
+# --- Video -----------------------------------------------------------
+section video cam "Video" "Quality and orientation of the picture" "$(esc "$RTSP_RES"), $(esc "$RTSP_FPS") fps"
+form_open video
+echo '<div class="cols"><div class="field"><label for="res">Resolution</label><select id="res" name="res">'
+option 1920x1080 "$RTSP_RES" "1920 × 1080 (Full HD)"
+option 1280x720  "$RTSP_RES" "1280 × 720 (HD)"
+option 640x480   "$RTSP_RES" "640 × 480"
+option 480x360   "$RTSP_RES" "480 × 360"
+case "$RTSP_RES" in
+  1920x1080|1280x720|640x480|480x360) ;;
+  *) option "$(esc "$RTSP_RES")" "$(esc "$RTSP_RES")" "$(esc "$RTSP_RES")" ;;
+esac
+echo '</select></div><div class="field"><label for="flip">Orientation</label><select id="flip" name="flip">'
+option 0 "$FLIP_MODE" "Normal"
+option 3 "$FLIP_MODE" "Rotated 180° (mounted upside down)"
+option 1 "$FLIP_MODE" "Flipped vertically"
+option 2 "$FLIP_MODE" "Mirrored horizontally"
+cat <<EOF
+</select></div>
+<div class="field"><label for="fps">Frame rate (fps)</label>
+  <input type="number" id="fps" name="fps" min="1" max="$FPS_MAX" value="$(esc "$RTSP_FPS")" inputmode="numeric" required/>
+  <small>1 to $FPS_MAX. The sensor cannot deliver more than $FPS_MAX fps.</small></div>
+<div class="field"><label for="bitrate">Bitrate (kbps)</label>
+  <input type="number" id="bitrate" name="bitrate" min="$BITRATE_MIN" max="$BITRATE_MAX" value="$(esc "$RTSP_BITRATE")" inputmode="numeric" required/>
+  <small>$BITRATE_MIN to $BITRATE_MAX. Around 4096 suits Full HD; use less if the stream stutters on weak WiFi.</small></div>
+</div>
+<p class="small">Changing the resolution, frame rate or bitrate briefly interrupts the stream.</p>
+EOF
+form_close; sec_close
+
+# --- OSD -------------------------------------------------------------
+OSD_STATE=Off; [ "$OSD_ENABLED" = 1 ] && OSD_STATE=On
+section osd text "On-screen display (OSD)" "Date and time shown in the picture" "$OSD_STATE"
+form_open osd
+toggle osd "$OSD_ENABLED" "Show date and time" "Drawn by the camera hardware, so it appears in the stream and the preview without slowing them down."
+_sel="$OSD_FORMAT"
+case "$OSD_FORMAT" in
+  '%d/%m/%Y %H:%M:%S'|'%d.%m.%Y %H:%M:%S'|'%Y-%m-%d %H:%M:%S'|'%m/%d/%Y %H:%M:%S'|'%d/%m/%Y'|'%H:%M:%S') ;;
+  *) _sel=custom ;;
+esac
+echo '<div data-when="osd=1"><div class="cols"><div class="field"><label for="osd_format">Format</label><select id="osd_format" name="osd_format">'
+option '%d/%m/%Y %H:%M:%S' "$_sel" "31/12/2026 23:59:59"
+option '%d.%m.%Y %H:%M:%S' "$_sel" "31.12.2026 23:59:59"
+option '%Y-%m-%d %H:%M:%S' "$_sel" "2026-12-31 23:59:59"
+option '%m/%d/%Y %H:%M:%S' "$_sel" "12/31/2026 23:59:59"
+option '%d/%m/%Y' "$_sel" "31/12/2026"
+option '%H:%M:%S' "$_sel" "23:59:59"
+option custom "$_sel" "Custom"
+cat <<EOF
+</select></div>
+<div class="field"><label for="osd_size">Text size</label><select id="osd_size" name="osd_size">
+EOF
+option 1 "$OSD_SIZE" Small; option 2 "$OSD_SIZE" Medium; option 3 "$OSD_SIZE" Large; option 4 "$OSD_SIZE" "Very large"
+cat <<EOF
+</select></div></div>
+<div class="field" id="osd_cw"><label for="osd_custom">Custom format</label>
+  <input type="text" id="osd_custom" name="osd_custom" value="$(esc "$OSD_FORMAT")" maxlength="32" autocapitalize="none" spellcheck="false"/>
+  <small><code>%d</code> day, <code>%m</code> month, <code>%Y</code> year, <code>%H:%M:%S</code> time. Letters outside these codes cannot be shown.</small></div>
+<div class="cols">
+<div class="field"><label for="osd_x">Distance from left (px)</label>
+  <input type="number" id="osd_x" name="osd_x" min="0" max="1904" value="$(esc "$OSD_X")" inputmode="numeric" required/></div>
+<div class="field"><label for="osd_y">Distance from top (px)</label>
+  <input type="number" id="osd_y" name="osd_y" min="0" max="1064" value="$(esc "$OSD_Y")" inputmode="numeric" required/></div>
+<div class="field"><label for="osd_color">Text color</label>
+  <input type="color" id="osd_color" name="osd_color" value="#$(esc "$OSD_COLOR")"/></div>
+</div></div>
+<script>
+(function(){
+  var s=document.getElementById('osd_format'), w=document.getElementById('osd_cw');
+  s.onchange=function(){ w.hidden=s.value!=='custom'; }; s.onchange();
+})();
+</script>
+EOF
+form_close; sec_close
+
+# --- Date & time -----------------------------------------------------
+section time clock "Date and time" "Time zone and time server" "$(date +'%Y-%m-%d %H:%M')"
+form_open time
+echo '<div class="field"><label for="tz">Time zone</label><select id="tz" name="tz">'
+[ -n "$ZONES" ] && awk -F'|' -v n="$TIMEZONE_NAME" -v p="$TIMEZONE_POSIX" '
+  { name[NR] = $1; if ($1 == n) sel = $1; else if (!same && $2 == p) same = $1 }
+  END {
+    # a zone set by its rule only: show the first zone with that rule
+    if (!sel && (n == "" || n == p)) sel = same
+    if (!sel) print "<option value=\"keep\" selected>Custom rule</option>"
+    for (i = 1; i <= NR; i++) {
+      label = name[i]; gsub("_", " ", label)
+      print "<option value=\"" name[i] "\"" (name[i] == sel ? " selected" : "") ">" label "</option>"
+    }
+  }' "$ZONES"
+NTP_STATE="Automatic time sync is <b>off</b>."
+[ "$NTP_ENABLED" = 1 ] && NTP_STATE="Automatic time sync is <b>on</b>."
+cat <<EOF
+</select></div>
+<div class="field"><label for="ntp_server">Time server (NTP)</label>
+  <input type="text" id="ntp_server" name="ntp_server" value="$(esc "$NTP_SERVER")" autocapitalize="none" spellcheck="false" required/>
+  <small>$NTP_STATE Switch it under <a href="/cgi-bin/scripts#02-ntpd">Services</a>.</small></div>
+<p class="small">The camera has no clock battery and starts in 1970 after a power cut. A time server
+corrects this; without internet access, set the clock from this device.</p>
+<input type="hidden" name="set_now" id="set_now" value=""/>
+<div class="btns"><button class="btn btn-p" type="submit">Save</button>
+<button class="btn" type="submit" onclick="document.getElementById('set_now').value=Math.floor(Date.now()/1000)">Set clock from this device</button></div>
+</form>
+EOF
+sec_close
+
+# --- Security --------------------------------------------------------
+WEB_ON=0; [ -n "${WEB_PASSWORD:-}" ] && WEB_ON=1
+RTSP_ON=0; [ -n "$RTSP_PASS" ] && RTSP_ON=1
+case "$WEB_ON$RTSP_ON" in
+  11) SEC_STATE='<span class="badge ok">Protected</span>' ;;
+  00) SEC_STATE='<span class="badge err">Not protected</span>' ;;
+  *)  SEC_STATE='<span class="badge warn">Partly protected</span>' ;;
+esac
+section security lock "Security" "Passwords for the web interface and the stream" "$SEC_STATE"
+form_open web
+toggle web_on "$WEB_ON" "Protect the web interface" "Asks for a password before showing the preview or any setting."
+echo '<div data-when="web_on=1">'
+pw_field web_pass "Password" "${WEB_PASSWORD:-}" required
+echo '</div>'
+form_close
+echo '<hr/>'
+if [ "$RTSP_ON" = 0 ] && ! rtsp_auth_supported; then
+  echo '<p class="small">The installed RTSP server does not support a password: anyone in your network can watch the stream.</p>'
+else
+form_open rtsp
+toggle rtsp_on "$RTSP_ON" "Protect the video stream (RTSP)" "Players and recorders must log in to watch. Saving briefly interrupts the stream."
+cat <<EOF
+<div data-when="rtsp_on=1"><div class="cols"><div class="field"><label for="rtsp_user">User name</label>
+<input type="text" id="rtsp_user" name="rtsp_user" value="$(esc "$RTSP_USER")" pattern="[^:]+" autocomplete="off" autocapitalize="none" spellcheck="false" required/></div>
+EOF
+pw_field rtsp_pass "Password" "$RTSP_PASS" required
+echo '</div></div>'
+form_close
+fi
+sec_close
+
+# --- Maintenance -----------------------------------------------------
+section maintenance tool "Maintenance" "Updates, SD card and restart" ""
+task()
+{
+  # task <cmd> <title> <description> <button> <confirm question> [class]
+  echo "<form class=\"task\" method=\"post\" action=\"/cgi-bin/action\" data-confirm=\"$5\"><input type=\"hidden\" name=\"cmd\" value=\"$1\"/><span><b>$2</b><small>$3</small></span><button class=\"btn $6\" type=\"submit\">$4</button></form>"
+}
+if [ -x /etc/fang_hacks.sh ]; then
+  task update "Update system files" "Copies the startup scripts from the SD card to the camera, for example after you updated the card." "Update" "Update the system files? General settings, network mode and web password return to the defaults on the SD card."
+else
+  task apply "Install FangHacks" "Copies the startup scripts to the camera. Needed once for a new card." "Install" "Install FangHacks on this camera?" btn-p
+fi
+RESIZED=0
+for _d in /media/mmcblk0p2/data /media/mmcblk1p2/data; do [ -e "$_d/.resize" ] && RESIZED=1; done
+[ "$RESIZED" = 1 ] || task expandfs "Use the whole SD card" "Grows the data partition to the full size of the card at the next restart." "Expand" "Expand the data partition? Do not remove the card until the camera has restarted."
+task reboot "Restart camera" "Takes about a minute. The stream is interrupted." "Restart" "Restart the camera now?" btn-err
+sec_close
+
+html_footer

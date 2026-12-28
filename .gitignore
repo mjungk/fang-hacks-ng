@@ -1,0 +1,20 @@
+# build outputs and backups
+releases/
+__pycache__/
+*.bak
+*.img
+*.iso
+
+# proprietary SONiX files, see tools/rtsp-server/README.md
+snx_rtsp_server
+libsnx_*.so
+tools/rtsp-server/sdk/
+
+# personal settings and keys
+bootstrap/fang_hacks_rescue.cfg
+data/etc/rtsp.auth
+data/etc/dropbear/authorized_keys
+data/etc/dropbear/*_host_key
+
+# logs
+*.log

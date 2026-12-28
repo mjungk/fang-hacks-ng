@@ -1,0 +1,83 @@
+#!/bin/sh
+# =====================================================================
+# 22-osd - timestamp / text overlay via the ISP OSD.
+#
+# Config file <data>/etc/osd.conf:
+#   OSD_ENABLED=0                    # 1 = show overlay
+#   OSD_FORMAT="%d/%m/%Y %H:%M:%S"   # strftime (charset: 0-9 : - / . , space)
+#   OSD_COLOR=FFFFFF                 # RRGGBB
+#   OSD_SIZE=3                       # 1 small, 2 medium, 3 large, 4 very large
+#   OSD_X=8   OSD_Y=8                # position in pixels (top-left corner)
+#
+# Uses usr/bin/snx_osd.  The ISP hardware blends the text into the frames
+# before they are encoded, so it appears in the RTSP stream and the snapshot
+# without extra encoding work or delay.
+# =====================================================================
+# shellcheck disable=SC1091
+[ -f /etc/fang_hacks.cfg ] && . /etc/fang_hacks.cfg
+
+find_data_home()
+{
+  if [ -n "${HACKS_HOME:-}" ] && [ -d "$HACKS_HOME/etc/scripts" ]; then
+    echo "$HACKS_HOME"; return 0
+  fi
+  for _m in /media/mmcblk0p2 /media/mmcblk1p2; do
+    [ -d "$_m/data/etc/scripts" ] && { echo "$_m/data"; return 0; }
+  done
+  _mp=$(awk '$2 ~ /^\/media\/mmcblk[01]p2$/ { print $2 "/data"; exit }' /proc/mounts 2>/dev/null)
+  [ -n "$_mp" ] && [ -d "$_mp/etc/scripts" ] && { echo "$_mp"; return 0; }
+  echo ""
+}
+
+DATA_HOME="$(find_data_home)"
+OCONF="$DATA_HOME/etc/osd.conf"
+OSD_BIN="$DATA_HOME/usr/bin/snx_osd"
+PIDFILE="/var/run/snx_osd.pid"
+
+[ -f "$OCONF" ] && . "$OCONF" 2>/dev/null
+OSD_ENABLED="${OSD_ENABLED:-0}"
+OSD_FORMAT="${OSD_FORMAT:-%d/%m/%Y %H:%M:%S}"
+OSD_COLOR="${OSD_COLOR:-FFFFFF}"
+OSD_SIZE="${OSD_SIZE:-3}"
+OSD_X="${OSD_X:-8}"
+OSD_Y="${OSD_Y:-8}"
+
+start()
+{
+  [ "$OSD_ENABLED" = 1 ] || { echo "OSD disabled (OSD_ENABLED=0)"; return 0; }
+  [ -x "$OSD_BIN" ] || { echo "OSD helper missing: $OSD_BIN"; return 1; }
+  if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+    echo "snx_osd already running"; return 0
+  fi
+  LD_LIBRARY_PATH="$DATA_HOME/lib:$DATA_HOME/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export LD_LIBRARY_PATH
+  "$OSD_BIN" -f "$OSD_FORMAT" -c "$OSD_COLOR" -s "$OSD_SIZE" -x "$OSD_X" -y "$OSD_Y" >> /tmp/osd.log 2>&1 &
+  echo $! > "$PIDFILE"
+  echo "OSD started"
+}
+
+stop()
+{
+  if [ -f "$PIDFILE" ]; then
+    kill "$(cat "$PIDFILE")" 2>/dev/null
+    rm -f "$PIDFILE"
+  fi
+  killall snx_osd 2>/dev/null
+  echo "OSD stopped"
+}
+
+status()
+{
+  if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+    echo "running"; return 0
+  fi
+  echo "stopped"; return 1
+}
+
+case "$1" in
+  start)   start ;;
+  stop)    stop ;;
+  restart) stop; sleep 1; start ;;
+  status)  status ;;
+  *)       start ;;
+esac

@@ -1,0 +1,61 @@
+#!/bin/sh
+# ------------------------------------------------------------------
+# rcS - first-stage init script (replaces the vendor one)
+# Drivers etc. are loaded here BEFORE the sd-card apps start, so the
+# fully-local stack has everything it needs.
+# ------------------------------------------------------------------
+# shellcheck disable=SC1091
+. /etc/fang_hacks.cfg
+DISABLE_CLOUD="${DISABLE_CLOUD:-1}"
+
+echo "Load drivers..."
+
+modprobe snx_gpio
+modprobe snx_i2s_gpio
+modprobe snx_nvram
+
+/etc/init.d/videomdprob.sh &
+/etc/init.d/audmdprob.sh &
+
+#power on sensor
+/bin/gpio_ms1 -n 6 -m 1 -v 1
+modprobe mt7601Usta
+
+modprobe snx_sd
+if [ "$DISABLE_CLOUD" -eq 0 ]; then
+  # the vendor stack needs the watchdog; local mode does not
+  modprobe snx_wdt
+fi
+modprobe 8188eu
+
+if [ -f /lib/modules/2.6.35.12/kernel/drivers/bcmdhd.ko ]; then
+	/bin/bcmdl -n /usr/share/WUBB-738GN_4.2/Wi-Fi/nvram_wubb-743gn.nvm /usr/share/WUBB-738GN_4.2/Wi-Fi/cooee.bin.trx -C 10
+	modprobe bcmdhd
+fi
+
+# Start all init scripts in /etc/init.d
+for i in /etc/init.d/S??* ;do
+	[ ! -f "$i" ] && continue
+	case "$i" in
+	*.sh)
+		(
+		  trap - INT QUIT TSTP
+		  set start
+		  . "$i"
+		)
+		;;
+	*)
+		"$i" start
+		;;
+	esac
+done
+
+# Here start our services (fang_hacks.sh handles the local stack)
+/etc/init.d/rc.local &
+
+# Vendor hardware sanity-check; initialises the ISP/sensor stack.
+/usr/bin/singleBoadTest/singleBoadTest
+
+if [ "$DISABLE_CLOUD" -eq 0 ]; then
+  /usr/bin/iSC3S/iSC3S &
+fi
