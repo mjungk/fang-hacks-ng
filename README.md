@@ -108,5 +108,5 @@ This project is not affiliated with Xiaomi or SONiX.
 
 ## AI disclaimer
 
-This project was developed with the help of AI tools (Claude Opus 5.6 and DeepSeek V3.1 Flash).
+This project was developed with the help of AI tools (Claude Opus 5.6 and DeepSeek V4.1 Flash).
 The code has been reviewed and tested, but errors or issues may still exist. Use this project at your own risk.
